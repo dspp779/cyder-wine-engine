@@ -1,46 +1,59 @@
-# Mach port leak when vkWaitSemaphores on a timeline semaphore times out
+# Timed-out vkWaitSemaphores leaks one Mach port per wait (notifyListener never fires)
 
-Queue #15 · S3 · To: KhronosGroup/MoltenVK, GitHub issue · Draft, not filed
+Queue #15 · S3 · To: KhronosGroup/MoltenVK, GitHub issue · Ready to file
+once the user has checked it
 
 ## Issue text
 
-**Environment.** MoltenVK `<main SHA>` (also seen with 1.4.2),
-macOS `<version>`, `<Mac model, GPU>`.
+**Environment.** MoltenVK `main` (`5189f8de86`, 2026-10-13; same code in
+1.4.2), macOS 27.2.1, Apple M4. First seen on Intel Macs with DXVK.
 
-When `vkWaitSemaphores` / `vkWaitSemaphoresKHR` waits on a timeline
-semaphore with a finite timeout and the timeout expires, a Mach receive
-right is left behind. A program that waits like this many times per second
-(DXVK does) gains about 80 receive rights per second, shown as "Ports" in
-Activity Monitor, until it stutters. Restarting the process clears them.
+`mvkWaitSemaphores()` creates a new `MVKFenceSitter` for each call, and
+`MVKTimelineSemaphoreMTLEvent::registerWait()` registers its
+`MTLSharedEventListener` with
+`-[MTLSharedEvent notifyListener:atValue:block:]` for the awaited value.
+When the wait times out, `unregisterWait()` removes the sitter from
+`_sitters`, but the Metal registration stays. Metal keeps one Mach port per
+registration that has not fired, and does not give it back when the
+listener or the event is released. A program that waits with a short
+timeout many times per second (DXVK does) gains ports until the process
+stutters; we saw about 80 per second in a long game session.
 
-**Analysis.** The host wait registers a listener with
-`-[MTLSharedEvent notifyListener:atValue:block:]` (through
-`MVKFenceSitter`). When the wait gives up on timeout, the registration
-cannot be cancelled, and each abandoned wait keeps its port. Releasing the
-listener object does not cancel registrations already made. Polling the
-semaphore's counter value until the deadline avoids listeners
-altogether; we use a poll interval of about 100 µs downstream.
+**Reproduction** (Metal only, mirroring what `mvkWaitSemaphores()` does per
+call: new listener, `notifyListener:atValue:block:`, release the listener):
 
-**Steps to reproduce.** `<small Vulkan program: a timeline semaphore that is
-never signaled, waited on with a 1 ms timeout in a loop; watch the process's
-port count with Activity Monitor or a mach_port_names() loop; to be
-written>`.
+    value already reached (fires)      waits 2000: ports 53 -> 58 (+5)
+    value never reached (timed out)    waits 2000: ports 58 -> 2058 (+2000)
+    after the MTLSharedEvent is released: ports 2058
 
-**Expected.** The port count stays flat.
+(`mach_port_names()` count of the task; small program attached on request.)
 
-**Actual.** It grows with each timed-out wait.
+Each pending registration also holds a `retain()` on the semaphore until it
+fires.
+
+**Expected.** A timed-out wait leaves no resources behind.
+
+**Suggestion.** Since a Metal registration cannot be cancelled, the host
+wait could avoid it: poll `signaledValue` until the deadline (we use about
+100 µs between checks), or keep one long-lived listener per semaphore and
+re-arm it only for values not yet registered.
+
+Related: #1860 (fixed the listener object leak, not the registration).
 
 ## Before filing
 
-- [ ] Search MoltenVK issues (#1860 is related: it frees the listener but
-      not the registration) and comment there instead if it fits.
-- [ ] Write the small reproducer; run it against `main`.
-- [ ] The issue describes the cause; a PR would need the user's Khronos CLA
-      and a line-by-line review (plan, section 0).
+- [ ] The user reads the text and decides to file. Optional: run a small
+      Vulkan loop against a stock `main` build to add an end-to-end number
+      (not done; we only have our patched MoltenVK built locally).
+- [ ] Our patch is not offered unless asked; a PR needs the Khronos CLA and
+      a line-by-line review (plan, section 0).
 
 ## Internal evidence (do not copy into the issue)
 
-- CyderBits `docs/maplestory-classic-dxvk-ports-leak.md` (rate, mechanism).
-- `patches/cyder-moltenvk-timeline-wait-poll.patch` and the shim under
-  `tools/cyder-mvk-timeline-wait-poll/`.
-- Seen with MapleStory Classic on DXVK.
+- `repro/metal-listener-ports.m` (the program above).
+- `main` read 2026-12-10: `MVKSync.mm` `registerWait()` (line ~209) and
+  `mvkWaitSemaphores()` (line ~402). `gh` searches for "notifyListener
+  leak", "mach port leak", "timeline semaphore leak" found nothing.
+- CyderBits `docs/maplestory-classic-dxvk-ports-leak.md`;
+  `patches/cyder-moltenvk-timeline-wait-poll.patch`. Seen with MapleStory
+  Classic on DXVK.

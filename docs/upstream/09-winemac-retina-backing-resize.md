@@ -1,7 +1,18 @@
 # winemac.drv: OpenGL window goes black after resize, fullscreen toggle or minimize on Retina displays
 
 Queue #9 · S2 · To: Wine Bugzilla, or CodeWeavers if CrossOver-only ·
-Component: winemac.drv · Draft, not filed
+Component: winemac.drv · **Held: not attempted on master.**
+
+## Status (2026-12-10)
+
+- **Code:** master's `cocoa_opengl.m` has the same backing-size logic as
+  CrossOver 26.3 (the differences are types only), so the path exists
+  upstream.
+- **Not reproduced:** needs a GL program resized, toggled fullscreen and
+  minimized on a Retina display, with someone watching the window (window
+  captures from the host do not show GL content; see #13). Not done.
+- **Next:** find a free GL/DirectDraw program, run it on master with the
+  user watching, then decide. File nothing until then.
 
 ## Report text
 

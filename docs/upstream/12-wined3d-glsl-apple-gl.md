@@ -1,44 +1,34 @@
-# wined3d: GLSL shaders fail to compile on macOS OpenGL 4.1 (integer mix() and derivative-control functions)
+# wined3d: shader model 4 enabled without EXT_shader_integer_mix on macOS (CrossOver)
 
-Queue #12 · S3 · To: Wine Bugzilla · Component: directx-d3d · Draft, not filed
+Queue #12 · S3 · **Not a Wine bug.** To: CodeWeavers (CrossOver), if at all ·
+Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model,
-GPU>`, wined3d GL renderer.
+**Upstream Wine is correct here.** On master `f62d10f7ac`,
+`shader_glsl_get_shader_model()` (`dlls/wined3d/glsl_shader.c`) reports
+shader model 4 only when `EXT_shader_integer_mix` is supported, and shader
+model 5 only with `ARB_derivative_control` as well. macOS's OpenGL 4.1 core
+profile has neither, so upstream wined3d's GL renderer stays at shader
+model 3 on macOS and never generates the GLSL that fails.
 
-On macOS's OpenGL 4.1 core profile, some shaders wined3d generates fail to
-compile, and their draws are skipped:
+**CrossOver changes this.** The stock CrossOver 26.3 source (before our
+patches) comments out the integer-mix requirement in that function, so it
+reports shader model 4 on Apple GL and then emits integer `mix()` that does
+not compile. Our patch adds fallbacks for that case. The SM5 opt-in in our
+patch goes further than either.
 
-- the `ftoi`/`ftou` code uses integer `mix()`, which needs
-  `EXT_shader_integer_mix`; Apple GL does not expose it;
-- `deriv_rtx/rty_coarse/fine` use `dFdxCoarse`/`dFdxFine` and friends, which
-  need `ARB_derivative_control` (GL 4.5); Apple GL lacks it.
+So there is nothing to report to Wine. A note to CodeWeavers is possible:
+"with the integer-mix requirement disabled, `ftoi`/`ftou` and the
+coarse/fine derivatives emit GLSL that Apple GL rejects". It is low value
+for them and needs no work from us; leave it unless we are in contact with
+them for another reason.
 
-**Steps to reproduce.** `<a shader-model-4 D3D10/11 program that uses
-ftoi/ftou or coarse/fine derivatives, run with the GL renderer on macOS;
-to be found>`. The GLSL compile errors show with `WINEDEBUG=+d3d_shader`.
+## Internal evidence
 
-**Expected.** The shaders compile (plain arithmetic and `dFdx`/`dFdy` can
-stand in when the extensions are missing).
-
-**Actual.** GLSL compile errors; affected draws are missing.
-
-**Not known.** Whether wined3d is meant to require these extensions for
-shader model 4 (if so, the right outcome is a lower shader model on macOS,
-not a fallback).
-
-## Before filing
-
-- [ ] Reproduce on master with a free program; capture the compile errors.
-- [ ] Check on master whether these functions already check the
-      extensions.
-- [ ] Leave our separate shader-model-5 opt-in out of the report; it is a
-      Cyder hack.
-- [ ] Clean-room checklist (plan, section 10).
-
-## Internal evidence (do not copy into the report)
-
+- Master: `shader_glsl_get_shader_model()`; extension use at
+  `glsl_shader.c` lines 7765 and 7880 (both guarded).
+- CrossOver 26.3 tarball: `glsl_shader.c` line 11399,
+  `/* && gl_info->supported[EXT_SHADER_INTEGER_MIX] */`.
 - `patches/README.md`, `cyder-wined3d-gl-sm5-feature-level-11` entry.
-- MapleStory (TMS) skill effects missing on Intel, NVIDIA and AMD Macs with
-  the GL renderer.
+- MapleStory (TMS) skill effects on the GL renderer.

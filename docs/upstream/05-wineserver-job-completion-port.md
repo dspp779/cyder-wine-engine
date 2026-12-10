@@ -1,42 +1,30 @@
-# wineserver: crash in add_completion() on job teardown with a freed completion port
+# wineserver: crash in add_completion() on job teardown
 
-Queue #5 · S1 · To: Wine Bugzilla · Component: wineserver · Draft, not filed ·
-Root cause unknown
+Queue #5 · S1 · To: Wine Bugzilla · Component: wineserver ·
+**Held: not reproduced on master; our stated cause does not match master's code** ·
+Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+- **Code on master:** `set_job_completion_port` takes a reference on the
+  completion object (`get_completion_obj()`), and `job_destroy()` releases
+  it. So "the job keeps a dangling port" (our patch's comment) is not
+  supported by the code; CrossOver's version matches master here.
+- **Run on master:** `repro/teardown-pipe-job.c` (job with a completion port
+  whose handle is closed, child killed in the job) ran 20 rounds without a
+  crash.
+- **A better lead:** `add_completion()` walks `completion->wait_queue` with
+  a plain `LIST_FOR_EACH_ENTRY` and calls `wake_up()` inside. That is the
+  same shape as #1 (waking a dying thread can free things mid-walk), and our
+  guard also switched that loop to the `_SAFE` variant. The crash may belong
+  to #1 rather than to job ownership.
 
-When a process in a job object exits, wineserver can crash in
-`add_completion()` on the path `release_job_process → add_job_completion →
-add_completion`, with a fault at 0x18 (or an invalid wait), because
-`job->completion_port` points to a completion object that has already been
-freed.
+**Do not file.** Fold into #1: if #1 reproduces, check whether
+`add_completion()`'s loop is a second site of the same bug.
 
-**Analysis.** The job seems to keep a pointer to its completion port that
-outlives the port. We have not found where the reference is dropped; we only
-guard the use.
+## Internal evidence
 
-**Steps to reproduce.** `<synthetic program: create a job with
-JobObjectAssociateCompletionPortInformation, close the port handle, let the
-job's process exit; to be written and checked against Windows>`.
-
-**Expected (Windows).** `<to be probed on Windows: whether the job keeps the
-port alive after its handle is closed>`.
-
-**Not known.** Root cause; whether closing the port handle first is enough
-to trigger it.
-
-## Before filing
-
-- [ ] Probe on Windows what happens when the port handle is closed before
-      the job's processes exit.
-- [ ] Read how `struct job` holds `completion_port` on master (owning or
-      not).
-- [ ] Clean-room checklist (plan, section 10).
-
-## Internal evidence (do not copy into the report)
-
-- `patches/README.md`, `cyder-wineserver-add-completion-guard` entry.
-- `docs/wineserver-teardown-hardening-cyder008.md`.
-- Seen with MapleStory Classic when leaving the game.
+- `patches/cyder-wineserver-add-completion-guard.patch`;
+  `docs/wineserver-teardown-hardening-cyder008.md`.
+- Master `server/process.c` (`set_job_completion_port`, `job_destroy`),
+  `server/completion.c` (`add_completion`).

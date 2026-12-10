@@ -1,39 +1,32 @@
-# win32u: MsgWaitForMultipleObjects validates the handle list even when the message queue is already ready
+# MsgWaitForMultipleObjects with an invalid handle and queued input — already Wine bug 60482
 
-Queue #8 · S2 · To: Wine Bugzilla · Component: win32u · Draft, not filed ·
-Needs a Windows probe and a reproduction on master first
+Queue #8 · S2 · **Already reported** as
+[bug 60482](https://bugs.winehq.org/show_bug.cgi?id=60482) (UNCONFIRMED) ·
+Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+Bug 60482 (reported 2026-10-11 against 11.19 on Linux) describes our case:
+`MsgWaitForMultipleObjects` with invalid handles and
+`QS_POSTMESSAGE`/`QS_ALLPOSTMESSAGE` after a window has been created
+returns `WAIT_FAILED`/`ERROR_INVALID_HANDLE` on Wine, but
+`WAIT_OBJECT_0 + nCount` on Windows 10 22H2. It has a test program, a
+Windows result, and the reporter names MapleStory (it disconnects after
+about 30 s). Zeb Figura asked which application needs it; nothing since.
 
-When a message wait is issued while input is already queued, Wine first
-processes driver events, finds the queue ready, but still passes the
-caller's handle list to `NtWaitForMultipleObjects`. If that list holds a
-handle that is not valid yet, the wait fails with
-`STATUS_INVALID_HANDLE` (0xc0000008) instead of returning the queue-ready
-result. A program that hands off its message loop this way stays on a black
-screen.
+Our probe on master `f62d10f7ac` (macOS, M4) with a posted message queued
+and one invalid handle: `WAIT_FAILED`, error 6, both before and after
+creating a window.
 
-**Expected (Windows).** `<to be probed: MsgWaitForMultipleObjectsEx with
-queued input and an invalid handle in the list; does it return
-WAIT_OBJECT_0 + nCount, or fail?>`
+**No new report.** A comment on 60482 would add only "also on macOS master
+`f62d10f7ac`". Post it only if the user wants to bump the bug; the
+reporter already named the application.
 
-**Actual.** The wait fails with an invalid-handle error.
+Note for the engine: our patch returns the queue-ready result when driver
+events already reported the queue ready, which is what 60482 asks for.
 
-**Not known.** Windows' behaviour (above). Whether upstream master behaves
-the same; seen only on our CrossOver-based engine so far.
+## Internal evidence
 
-## Before filing
-
-- [ ] Write the Windows probe and run it on Windows. If Windows also fails,
-      drop this item.
-- [ ] Run the same probe on master.
-- [ ] Clean-room checklist (plan, section 10).
-
-## Internal evidence (do not copy into the report)
-
-- `patches/maplestory-cx26-message-wait-handoff.patch` (the fix returns the
-  queue result only when driver events already reported the queue ready).
-- `docs/maplestory-cx26-worklog.zh-TW.md`, 2026-08-15 entries: MapleStory
-  (TMS) reached its login screen after the change.
+- `repro/msgwait-invalid-handle.c` (master run 2026-12-10).
+- `patches/maplestory-cx26-message-wait-handoff.patch`;
+  `docs/maplestory-cx26-worklog.zh-TW.md`, 2026-08-15.

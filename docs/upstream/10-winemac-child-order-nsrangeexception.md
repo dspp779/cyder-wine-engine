@@ -1,6 +1,19 @@
 # winemac.drv: NSRangeException in -[WineWindow order:childWindow:relativeTo:] when leaving native fullscreen
 
-Queue #10 · S2 · To: Wine Bugzilla · Component: winemac.drv · Draft, not filed
+Queue #10 · S2 · To: Wine Bugzilla · Component: winemac.drv · **Held: code confirmed on master; runtime not attempted.**
+
+## Status (2026-12-10)
+
+- **Code on master:** `-[WineWindow order:childWindow:relativeTo:]` still
+  uses `indexOfObject:` on the window-server list without checking for
+  `NSNotFound` before `insertObject:atIndex:` (`cocoa_window.m`, around
+  line 1527). So the throw our test reproduces is possible upstream when the
+  sibling is missing from that list.
+- **Not reproduced on master at runtime:** needs a program with child
+  windows taken in and out of native fullscreen while someone watches, then
+  the exception read from the unified log. Not done.
+- **Next:** do that run with the user present. If the exception appears,
+  the report text below is ready apart from the steps.
 
 ## Report text
 

@@ -1,6 +1,17 @@
 # winemac.drv: first OpenGL frame is lost when a window returns from GDI to OpenGL
 
-Queue #13 · S3 · To: Wine Bugzilla · Component: winemac.drv · Draft, not filed
+Queue #13 · S3 · To: Wine Bugzilla · Component: winemac.drv · **Held: run on master was inconclusive.**
+
+## Status (2026-12-10)
+
+`repro/gl-gdi-gl.c` ran on master (window 300×300, each stage held 4 s).
+Window captures by ID (`screencapture -l`, `repro/winid.swift`) showed
+grey for the GL red stage, green for the GDI stage, and green for the final
+GL blue stage. Because the first GL stage was not captured either, the
+capture method does not see GL content, so this says nothing about the
+bug. **Next:** run it with the window in front and someone watching (or
+capture with a method that includes GL layers); file only if the third
+stage stays green or red on screen.
 
 ## Report text
 

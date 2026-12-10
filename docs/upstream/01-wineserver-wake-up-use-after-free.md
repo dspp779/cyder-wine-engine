@@ -1,65 +1,52 @@
 # wineserver: use-after-free in wake_up() when a waiting process is killed by a signal
 
-Queue #1 · S1 · To: Wine Bugzilla · Component: wineserver · Draft, not filed
+Queue #1 · S1 · To: Wine Bugzilla · Component: wineserver ·
+**Held: not reproduced on master** (0 of 20 on Apple Silicon) · Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
-MSync/ESync off.
+- **Master, M4 under Rosetta:** `winver.exe` started, then SIGTERM to its
+  process. A persistent wineserver (`-p`, so a normal exit can't hide a
+  crash) survived 10 of 10 plain runs and 10 of 10 with `MallocScribble=1`.
+  No crash reports.
+- **Our engine, Intel Mac, macOS 15.8:** 2 of 2 crashed (engine issue #15).
 
-When a Windows process is killed by a Unix signal while other threads wait
-on an object it holds, wineserver can crash with SIGSEGV in
-`event_sync_signal()`, called from `main_loop()`. The fault addresses seen
-were 0x18, 0x1d and 0x47. After the crash Wine's system processes
-(`services.exe`, `winedevice.exe`, `plugplay.exe`, `svchost.exe`,
-`rpcss.exe`, `explorer.exe /desktop`) stay alive with no server, blocked in
-`mach_msg`, and must be killed by hand.
+The code pattern is still there on master: `wake_up()` walks
+`obj->wait_queue` without holding `obj`, and waking a dead client can end
+in `kill_thread()` and `handle_table_destroy()`. But the trigger needs the
+wake-up write to fail with EPIPE at the right moment, which may depend on
+timing that Rosetta changes, or on CrossOver's process teardown.
 
-**Steps to reproduce.**
+**Do not file from code reading alone.** Next steps, in order:
 
-1. Start `winver.exe` in a fresh prefix.
-2. When its window is up, send SIGTERM to the `winver.exe` process itself.
-3. Watch wineserver.
+1. Run `repro/run-sigterm.sh` against master on an **Intel Mac** (or Linux).
+2. If it still does not crash, run the same steps on our current engine
+   build with the wake-up fix reverted, on this M4, to tell "Intel only"
+   from "CrossOver only".
+3. File only after a crash on master; then use the report text below.
 
-Closing the program normally (`taskkill /im winver.exe`) does not crash.
+## Report text (use only after a reproduction on master)
 
-**Expected.** The process ends, its handles are closed, and wineserver keeps
-running (or exits cleanly once no clients remain).
+**Environment.** Wine master `<SHA>`, `<macOS / Linux, CPU>`.
 
-**Actual.** wineserver crashes with SIGSEGV in `event_sync_signal()`.
+When a process is killed by a Unix signal, wineserver can crash with SIGSEGV
+in `event_sync_signal()` called from `main_loop()`, and Wine's system
+processes stay running without a server.
+
+**Steps.** Start `winver.exe`; send SIGTERM to the `winver.exe` process.
 
 **Analysis.** `wake_up()` walks `obj->wait_queue` without holding a
 reference to `obj`. Waking a thread of the dying process fails with EPIPE,
-so `send_thread_wakeup()` calls `kill_thread()`. When that is the process's
-last thread, its handle table is destroyed. If one of those handles held the
-last reference to `obj`, `obj` is freed while `wake_up()` is still walking
-its wait queue:
-
-`wake_up → wake_thread → send_thread_wakeup → kill_thread →
-remove_process_thread → handle_table_destroy → release_object(obj)`
-
-macOS malloc stack logging shows the freed block is the 80-byte
-`event_sync` object, freed by `handle_table_destroy` along that chain.
-Holding a reference to `obj` for the duration of the loop avoids it. A
-non-empty wait queue proves `obj` is still alive, since each waiter holds a
-reference.
-
-**Not known.** Whether it reproduces on Linux (the EPIPE path depends on
-timing). Whether SIGKILL or a real game crash triggers it the same way.
-
-## Before filing
-
-- [ ] Reproduce on unpatched upstream master on macOS; record SHA and count
-      of runs (we saw 2 of 2 on our engine).
-- [ ] Try the same steps on Linux master, and say the result either way.
-- [ ] Get the malloc stack log again on master, trimmed to the free and the
-      use, with no local paths.
-- [ ] Search Bugzilla for `event_sync_signal`, `wake_up` and
-      "wineserver crash SIGTERM".
-- [ ] Clean-room checklist (plan, section 10).
+so `send_thread_wakeup()` calls `kill_thread()`; for the process's last
+thread its handle table is destroyed, which can drop the last reference to
+`obj` while `wake_up()` is still walking its queue
+(`wake_up → wake_thread → send_thread_wakeup → kill_thread →
+remove_process_thread → handle_table_destroy → release_object(obj)`).
+Malloc stack logging showed the freed block is the 80-byte `event_sync`.
 
 ## Internal evidence (do not copy into the report)
 
-- Engine issue #15 (steps, log, effects).
-- `patches/README.md`, `cyder-wineserver-wake-up-hold-object.patch` entry.
-- Master check 2026-12-10 (`f62d10f7ac`): `wake_up()` unchanged.
+- `repro/run-sigterm.sh` (master runs 2026-12-10); engine issue #15;
+  `patches/README.md`, `cyder-wineserver-wake-up-hold-object.patch`.
+- Bugzilla search "event_sync_signal", "wineserver crash SIGTERM": nothing
+  relevant.

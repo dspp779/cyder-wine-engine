@@ -1,35 +1,44 @@
-# wpcap: pcap_init() called unconditionally crashes on macOS before 12.1
+# wpcap: DllMain calls pcap_init(), which is NULL on macOS before 12.1
 
-Queue #17 · S4 · To: Wine Bugzilla · Component: wpcap · Draft, not filed ·
-Only if Wine supports macOS older than 12.1
+Queue #17 · S4 · To: Wine Bugzilla · Component: wpcap · Ready to file once
+the user has checked it (no runtime reproduction: no Mac below 12.1)
 
 ## Report text
 
-**Environment.** Wine master `<SHA>` built with a macOS SDK that declares
-`pcap_init()`, run on macOS `<older than 12.1>`.
+**Environment.** Wine master `f62d10f7ac`, built for x86_64 with the macOS
+27.2 SDK and `-mmacosx-version-min=10.15` (the floor in Wine's README).
 
-`dlls/wpcap/unixlib.c` calls `pcap_init()` unconditionally. The macOS SDK
-declares it as available from macOS 12.1, so a build that targets an older
-macOS links it as a weak import, which is NULL on older systems. Any program
-that loads `wpcap` there jumps to NULL. libpcap before `pcap_init()` existed
-needs no initialization, so the wrapper could report success when the
-function is missing.
+`wpcap.dll` calls `pcap_init()` from `DllMain` on process attach (through
+the `init` unix call, to set UTF-8 encoding). The macOS SDK marks
+`pcap_init()` as available from macOS 12.1, so when Wine is built for an
+older deployment target the call is linked as a weak import, which is NULL
+on macOS 10.15 to 12.0. Any program that loads `wpcap.dll` there would jump
+to address 0.
 
-**Steps to reproduce.** Build master with a deployment target below 12.1,
-run a program that loads `wpcap.dll` on such a macOS.
+clang says so when the file is compiled for 10.15:
 
-**Not known.** Whether this matters: it depends on Wine's supported macOS
-floor.
+    dlls/wpcap/unixlib.c:249:12: warning: 'pcap_init' is only available on
+    macOS 12.1 or newer [-Wunguarded-availability-new]
+
+and the linked library imports `_pcap_init [weak-import] (from libpcap)`.
+
+libpcap releases older than `pcap_init()` need no initialization, so
+treating a missing function as success would match their behaviour.
+
+**Not tested.** We have no Mac running 10.15–12.0, so the crash itself was
+not observed; this report is from the compiler warning and the import table.
 
 ## Before filing
 
-- [ ] Find Wine's supported minimum macOS version (configure checks,
-      release notes). If it is 12.1 or later, drop this item.
-- [ ] Reproduce on that floor.
-- [ ] Clean-room checklist (plan, section 10).
+- [ ] The user reads the report and decides to file (no Windows-side
+      question here).
+- [ ] Clean-room checklist (plan, section 10): nothing Microsoft involved.
 
 ## Internal evidence (do not copy into the report)
 
-- `patches/README.md`, `cyder-wpcap-pcap-init-availability` entry, and
+- Checked 2026-12-10: compiled master's `dlls/wpcap/unixlib.c` against the
+  master build tree with `-mmacosx-version-min=10.15
+  -Wunguarded-availability`; `nm -m` shows the weak import. Bugzilla search
+  "pcap_init": only bug 54795 (configure, closed invalid), unrelated.
+- `patches/README.md`, `cyder-wpcap-pcap-init-availability` entry;
   `tests/test-wpcap-pcap-init-availability.sh`.
-- Found by the engine's weak-import scan, not by a program.

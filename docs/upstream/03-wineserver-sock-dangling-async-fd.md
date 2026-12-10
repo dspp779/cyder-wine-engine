@@ -1,46 +1,63 @@
-# wineserver: socket asyncs keep a dangling fd after accept or init replaces the socket's fd
+# wineserver: crash in async_reselect() when a pending AFD poll's handle is used as the AcceptEx socket
 
-Queue #3 · S1 · To: Wine Bugzilla · Component: wineserver · Draft, not filed ·
-File after #2 and refer to it
+Queue #3 · S1 · To: Wine Bugzilla · Component: wineserver ·
+**Reproduced on master** (server lost in 6 of 6 runs) · Ready for the user to check and file
 
 ## Report text
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+**Environment.** Wine master `f62d10f7ac` (wine-12.0-rc1-28), x86_64 build,
+macOS 27.2.1 on Apple M4 (Rosetta 2).
 
-wineserver can crash with SIGSEGV at address 0x58 in `fd_reselect_async()`
-on the path `sock_poll_event → complete_async_poll → async_terminate →
-async_reselect → fd_reselect_async`.
+wineserver crashes when a poll is pending with an unconnected socket as its
+poll handle, `AcceptEx` then accepts a connection into that same socket, and
+the poll later completes.
 
-**Analysis.** `queue_async()` stores a weak (non-owning) `async->fd`.
-Socket I/O asyncs live on the socket's own queues (`read_q`, `write_q`,
-`accept_q`, `connect_q`, `poll_q`, `ifchange_q`), which `free_async_queue()`
-clears only when the socket is destroyed. `accept_into_socket()` and
-`init_socket()` release the socket's old fd and assign a new one without
-updating the weak `async->fd` of asyncs already queued on those queues. A
-later completion then dereferences the freed fd.
+**Steps to reproduce.**
 
-**Steps to reproduce.** `<synthetic program: queue an overlapped operation
-on a socket, then have accept or init replace its fd, then complete the
-operation; to be written and confirmed on master>`.
+1. Listening socket `L` on loopback; connect `c1` and `accept()` it as `s1`.
+2. Create socket `A`. Issue `IOCTL_AFD_POLL` **on handle `A`**, waiting for
+   `AFD_POLL_READ` on `s1`, timeout 60 s. It returns `STATUS_PENDING`.
+3. `AcceptEx(L, A, …)`, then connect a second client; the accept completes.
+4. `send(c1, "x", 1)` so the poll completes.
 
-**Expected.** Queued asyncs refer to the socket's current fd, or are
-completed when the old fd goes away.
+**Expected.** The poll completes; wineserver keeps running.
 
-**Actual.** Use of a freed fd; SIGSEGV.
+**Actual.** wineserver dies at step 4 in every run (6 of 6, with or
+without `MallocScribble`); 4 of the 6 printed "wineserver crashed, please
+enable coredumps". The macOS crash report:
 
-**Not known.** Whether a Windows program can reach this order of calls
-without a race.
+    EXC_BAD_ACCESS (SIGBUS) KERN_PROTECTION_FAILURE at 0x00007f9df7897b20
+    async_reselect
+    async_terminate
+    complete_async_polls
+    sock_poll_event
+    fd_poll_event
+    main_loop_epoll
+
+`WINEDEBUG=+server` shows the last server events as "socket … select
+event: 1", then "completing poll for socket …, wanted 0x1 got 0x41".
+
+**Analysis.** `accept_into_socket()` gives the accept socket a new fd and
+releases the old one, while the poll async queued on that socket's
+`poll_q` was created against the old fd. Completing that async then reads
+freed memory in `async_reselect()`. (The async holds a reference on its fd
+on master, so the freed object may be the queue or socket state rather
+than the fd itself; we have not pinned down which.)
 
 ## Before filing
 
-- [ ] Write the synthetic reproducer; confirm on master.
-- [ ] Re-read `accept_into_socket()` and `init_socket()` on master to make
-      sure the fd replacement still works this way.
-- [ ] Clean-room checklist (plan, section 10).
+- [ ] The user decides whether to attach the program; the four steps are
+      enough to write a Wine test from.
+- [ ] Optional: run it on Windows to confirm the poll completes normally.
+- [ ] Clean-room checklist (plan, section 10): nothing Microsoft involved.
 
 ## Internal evidence (do not copy into the report)
 
-- `patches/README.md`, entries for `cyder-wineserver-sock-rebind-async-fd`
-  and `cyder-wineserver-fd-reselect-async-null-ops` (the `si_addr=0x58`
-  capture).
-- Seen with MapleStory Classic.
+- `repro/afd-accept-poll.c`; runs on 2026-12-10: 3 plain + 3 with
+  `MallocScribble=1`; the persistent wineserver was gone after all 6, 4 printed the crash message. Crash reports
+  `wineserver-2026-12-10-204923.ips` and `-204927.ips`.
+- Our engine captured the same path (`si_addr=0x58`,
+  `sock_poll_event → complete_async_poll → async_terminate → async_reselect
+  → fd_reselect_async`) with MapleStory Classic. Our patch explained it as a
+  weak `async->fd`; master's `create_async()` holds a reference, so that
+  explanation is at least incomplete.

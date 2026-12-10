@@ -1,56 +1,59 @@
-# wineserver: set_fd_events() assertion when sock_reselect() runs on a socket that still has a pseudo-fd
+# wineserver: assertion in set_fd_events() when IOCTL_AFD_POLL includes an AFD handle with no socket
 
-Queue #2 · S1 · To: Wine Bugzilla · Component: wineserver · Draft, not filed
+Queue #2 · S1 · To: Wine Bugzilla · Component: wineserver ·
+**Reproduced on master** (2 of 2) · Ready for the user to check and file
 
 ## Report text
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+**Environment.** Wine master `f62d10f7ac` (wine-12.0-rc1-28), x86_64 build,
+macOS 27.2.1 on Apple M4 (Rosetta 2). The code involved is not
+macOS-specific.
 
-wineserver can abort with
+wineserver aborts with
 
-    set_fd_events: Assertion `poll_users[user] == fd' failed.
+    Assertion failed: (poll_users[user] == fd), function set_fd_events, file fd.c, line 1619.
 
-which hangs every process in the prefix. A socket that has not been
-initialized yet still uses a pseudo-fd, whose `poll_index` is -1.
-`sock_reselect()` passes that fd to `set_fd_events()`, which then indexes
-`poll_users[-1]`.
+when a program issues `IOCTL_AFD_POLL` and one entry of the socket array is
+a handle to `\Device\Afd` that has not been turned into a socket. Every
+process in the prefix then hangs or loses its server. Wine's system
+processes (`services.exe`, `winedevice.exe`, `plugplay.exe`, `svchost.exe`)
+stay running without a server and have to be killed by hand.
 
-**Steps to reproduce.** `<synthetic program: create a socket and drive one
-of the request handlers below before the socket is initialized; to be
-written and confirmed on master>`.
+**Steps to reproduce.**
 
-**Expected.** No abort; nothing to poll on a pseudo-fd.
+1. Open `\Device\Afd\repro` twice with `NtOpenFile` (as
+   `dlls/ws2_32/tests/afd.c` does); do not create a socket on either handle.
+2. Call `NtDeviceIoControlFile(first, IOCTL_AFD_POLL)` with timeout 0 and
+   one entry: the second handle, flags `AFD_POLL_READ`.
 
-**Actual.** Assertion failure in `set_fd_events()`; wineserver aborts.
+**Expected.** The call returns (an error or no events for that entry) and
+wineserver keeps running. Windows' result for this entry is not known yet.
 
-**Analysis.** Only the `sock_reselect_async()` call site checks for this
-case. The other `sock_reselect()` callers do not, among them the
-`recv_socket`, `send_socket` and `socket_get_events` request handlers. An
-older version of `sock_reselect()` had an equivalent check (a
-`sock->polling` test); it was lost when the socket code was rewritten.
+**Actual.** The assertion above; wineserver is gone.
 
-Separately, the same assertion can be reached through a stale poll slot
-after an fd is freed; that path was reported on wine-devel in 2018 and is a
-different cause.
-
-**Not known.** The exact Windows call sequence the program makes before the
-socket is initialized.
+**Analysis.** A handle opened on `\Device\Afd` gets a `struct sock` whose
+fd comes from `alloc_pseudo_fd()`, so its `poll_index` is -1.
+`poll_socket()` ends by calling `sock_reselect()` on every socket in the
+request, and `set_fd_events()` then reads `poll_users[-1]`. The
+`sock_reselect_async()` path already skips this case; `sock_reselect()`
+itself does not. The other ntdll entry points fail earlier
+(`server_get_unix_fd()`), so the poll array is the way in.
 
 ## Before filing
 
-- [ ] Write the synthetic reproducer and run it on master; without one,
-      say plainly that the analysis comes from reading the code.
-- [ ] Confirm which request handler hit it in our captured run.
-- [ ] Find the 2018 wine-devel thread's own URL (not the mirror) and cite it
-      only as related.
-- [ ] Search Bugzilla for "poll_users" and "set_fd_events".
-- [ ] Clean-room checklist (plan, section 10).
+- [ ] The user decides whether to attach the program. It is our own code
+      written with LLM help, so the safer choice for Wine is to describe
+      the two steps above (they are enough) instead of attaching it.
+- [ ] Optional: run the program on Windows to say what Windows returns for
+      that entry.
+- [ ] Clean-room checklist (plan, section 10): nothing Microsoft involved.
 
 ## Internal evidence (do not copy into the report)
 
-- `patches/README.md`, entries for `cyder-wineserver-sock-reselect-pseudo-fd`
-  and `cyder-wineserver-poll-slot-guard`.
-- CyderBits `docs/maplestory-classic-wineserver-hang.md`. Note: most of the
-  MapleStory Classic freezes recorded there were **silent** wineserver exits
-  without this assertion. Do not present this bug as their cause.
-- Master check 2026-12-10: `sock_reselect()` has no pseudo-fd check.
+- `repro/afd-poll-uninit.c`; run with `repro/run-master.sh` on 2026-12-10,
+  2 of 2 runs aborted. Orphaned system processes were seen both times.
+- Bugzilla searches "poll_users", "set_fd_events assertion": nothing.
+- How MapleStory Classic reached it in our engine is still unknown. Most of
+  its freezes were **silent** wineserver exits without this assertion, so
+  do not present this bug as their cause.
+- `patches/README.md`, `cyder-wineserver-sock-reselect-pseudo-fd` entry.

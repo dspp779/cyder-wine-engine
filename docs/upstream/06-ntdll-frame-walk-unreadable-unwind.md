@@ -1,42 +1,39 @@
-# ntdll: RtlWalkFrameChain() faults on unreadable or freed x86_64 unwind data
+# ntdll: RtlWalkFrameChain() on unreadable x86_64 unwind data
 
-Queue #6 · S2 · To: Wine Bugzilla · Component: ntdll · Draft, not filed ·
-Only if it reproduces on master
+Queue #6 · S2 · To: Wine Bugzilla · Component: ntdll ·
+**Held: cannot be tested on Apple Silicon; Windows behaviour unknown** ·
+Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+- **Master on M4 (Rosetta):** inconclusive. Our fixture
+  (`tests/fixtures/ntdll-frame-walk-guard.c`) registers a function table
+  whose unwind data is on a `PAGE_NOACCESS` page and calls
+  `RtlWalkFrameChain`. Under Rosetta the fault inside the walk produces
+  "rosetta error: unexpectedly need to EmulateForward on a synchronous
+  exception" and the process hangs; it ignores SIGTERM. That is a Rosetta
+  limit, not a Wine result.
+- **Windows:** unknown. This decides whether there is a bug at all: if
+  Windows also faults when unwind data is unreadable, drop the item.
+- **Prior art:** bug 54482 ("RtlCaptureStackBackTrace cause segv",
+  UNCONFIRMED, stale since 2024-11) is about walking past the stack end, a
+  different cause. Don't comment there.
 
-On x86_64, `RtlWalkFrameChain()` (used by `RtlCaptureStackBackTrace` and
-similar) stops when no runtime function entry is found. But a non-NULL entry
-can point to unwind data that is unreadable or was unmapped concurrently.
-`RtlVirtualUnwind2()` then raises a page fault inside the frame walk, and
-the caller (often an exception handler or a crash reporter) gets a second
-exception instead of the frames collected so far.
+**Next steps:** run the fixture on Windows, and on master on an Intel Mac
+or Linux. File only if Windows returns the collected frames and master
+faults.
 
-**Steps to reproduce.** A small program registers a function table with
-`RtlAddFunctionTable` whose unwind data lies on a page it then sets to
-`PAGE_NOACCESS`, and calls `RtlCaptureStackBackTrace`.
+## Report text (only if both checks above say "bug")
 
-**Expected (Windows).** `<to be probed on Windows: returns the frames
-collected so far, or faults?>`
+`RtlWalkFrameChain()` / `RtlCaptureStackBackTrace()` raise an access
+violation when a registered function entry points to unreadable unwind
+data; Windows `<result>`. Steps: `RtlAddFunctionTable` with unwind data on
+a page set to `PAGE_NOACCESS`, then capture a backtrace from inside that
+function.
 
-**Actual.** Access violation inside `RtlWalkFrameChain()`.
+## Internal evidence
 
-**Not known.** What Windows does here; that decides whether this is a bug at
-all.
-
-## Before filing
-
-- [ ] Run the probe on Windows first. If Windows faults too, drop this item.
-- [ ] Rebuild the probe as a standalone program (ours lives in our test
-      suite) and run it on master.
-- [ ] Clean-room checklist (plan, section 10).
-
-## Internal evidence (do not copy into the report)
-
-- `tests/fixtures/ntdll-frame-walk-guard.c`, `tests/test-ntdll-frame-walk-guard.sh`.
-- CyderBits `docs/upstream-prs/cyder-ntdll-frame-walk-page-fault.md` (written
-  as a PR dossier before the report-only policy; reuse its reproduction).
-- CyderBits `docs/maplestory-classic-cx26-frame-walk-debug.md`: seen when
-  MapleStory Classic's security module walks the stack.
+- `tests/fixtures/ntdll-frame-walk-guard.c`; CyderBits
+  `docs/upstream-prs/cyder-ntdll-frame-walk-page-fault.md`,
+  `docs/maplestory-classic-cx26-frame-walk-debug.md` (MapleStory Classic's
+  security module walking the stack).

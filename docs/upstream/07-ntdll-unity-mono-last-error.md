@@ -1,46 +1,30 @@
-# ntdll: Unity Mono gets the wrong GetLastError value on macOS because it reads the TEB through %gs
+# Unity Mono reads the wrong LastErrorValue through %gs on macOS (CrossOver only)
 
-Queue #7 · S2 · To: Wine Bugzilla, or CodeWeavers if CrossOver-only ·
-Component: ntdll · Draft, not filed
+Queue #7 · S2 · **Not a Wine bug.** To: CodeWeavers (CrossOver), if at all ·
+Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+- **Upstream master works.** On macOS, master switches GSBASE to the TEB
+  whenever Windows code runs (`_thread_set_tsd_base(data->teb)` in
+  `dlls/ntdll/unix/signal_x86_64.c`). `repro/gs-lasterror.c` on master `f62d10f7ac`:
+  `%gs:0x68` equals `GetLastError()` in 5 of 5 checks, and `%gs:0x30`
+  equals `NtCurrentTeb()`.
+- **CrossOver 26.3 differs.** Its `signal_x86_64.c` has no
+  `_thread_set_tsd_base` call; `%gs` stays on the host pthread data with a
+  few TEB fields mirrored. That's why Mono's `%gs:0x68` read returned host
+  data in our engine (Cities: Skylines II stopped with an `IOException`).
 
-Unity games that use Mono read `TEB.LastErrorValue` directly as
-`%gs:0x68`, both in Mono's C code and in every P/Invoke wrapper its JIT
-emits. On macOS, `%gs` points at the host pthread thread-specific data, not
-the TEB; Wine mirrors only a few TEB fields there (`Self`,
-`ThreadLocalStoragePointer`, `Peb`). So `Marshal.GetLastWin32Error()`
-returns unrelated host data (slot 13 is libc's `gmtime` buffer), and
-managed file APIs throw.
+Nothing to report to Wine. CodeWeavers probably know they trade this for
+something else (their approach predates upstream's). A short note is
+possible: "Unity Mono reads `%gs:0x68` directly; on CX26 that returns host
+TSD; Cities: Skylines II fails at start-up". Leave it unless we are in
+contact with them.
 
-**Steps to reproduce.** `<a small Unity Mono test, or the free Mono runtime
-build that uses the same inline TEB access, calling a Win32 API that sets
-an error and reading Marshal.GetLastWin32Error(); to be found>`.
-Seen with Cities: Skylines II, which stops at start-up with an
-`IOException`.
+**For the engine:** a rebase onto upstream's GSBASE approach would make our
+Mono code patch unnecessary.
 
-**Expected.** `GetLastWin32Error()` returns the Win32 error the API set.
+## Internal evidence
 
-**Actual.** It returns a host value; file APIs fail.
-
-**Not known.** Whether upstream Wine's macOS `%gs` setup differs from
-CrossOver's (if upstream already points `%gs` at the TEB, this is a
-CrossOver report). Whether Wine wants to handle this at all, since the
-program assumes the Windows `%gs` layout.
-
-## Before filing
-
-- [ ] Check how upstream master sets up `%gs` on macOS x86_64. If the TEB is
-      reachable at `%gs:0x68` upstream, send this to CodeWeavers instead.
-- [ ] Find a free reproducer; a paid game alone is not enough.
-- [ ] Describe the problem only. Our fix rewrites Mono's machine code at
-      load time; leave it out of the report entirely.
-- [ ] Clean-room checklist (plan, section 10). Mono is open source, so
-      reading its code is allowed.
-
-## Internal evidence (do not copy into the report)
-
+- `repro/gs-lasterror.c` (master run 2026-12-10).
 - `patches/README.md`, `cyder-ntdll-mono-gs-last-error` entry.
-- CyderBits `docs/games/` notes for Cities: Skylines II.

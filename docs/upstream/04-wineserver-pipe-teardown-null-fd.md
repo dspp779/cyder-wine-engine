@@ -1,46 +1,31 @@
 # wineserver: NULL fd dereferences while tearing down named pipes of a killed process
 
-Queue #4 · S1 · To: Wine Bugzilla · Component: wineserver · Draft, not filed ·
-File after #3; root cause unknown
+Queue #4 · S1 · To: Wine Bugzilla · Component: wineserver ·
+**Held: not reproduced on master; root cause unknown** · Checked 2026-12-10
 
-## Report text
+## Result
 
-**Environment.** Wine master `<SHA>`, macOS `<version>`, `<Mac model, CPU>`.
+`repro/teardown-pipe-job.c` connects a named pipe to a child process with
+overlapped reads pending on both ends (the child also in a job with a
+completion port), then `TerminateProcess`es the child; 20 rounds. On master
+(M4, Rosetta, `MallocScribble=1`, persistent server) all 20 rounds finished
+and the server stayed up.
 
-When a process with named-pipe connections is killed (or `wineserver -k`
-is used), wineserver can crash while destroying the pipe ends. Three
-signatures were captured, all on one chain:
+Our three crash signatures (`pipe_end_disconnect` at 0xf8,
+`async_terminate`/`is_fd_overlapped(NULL)`, `free_async_queue` at 0) came
+from MapleStory Classic leaving the game, often with `wineserver -k`. We
+never found why `pipe_end->fd` or `async->fd` was NULL.
 
-- `kill_process → handle_table_destroy → pipe_end_destroy →
-  pipe_end_disconnect → fd_async_wake_up`, SIGSEGV at 0xf8 (`&fd->wait_q`
-  with `pipe_end->fd` NULL);
-- `async_terminate()` with `async->fd` already NULL, SIGSEGV at 0 in
-  `is_fd_overlapped()` on a `STATUS_PIPE_BROKEN` wake-up;
-- `free_async_queue()` reached from `pipe_end_disconnect()`, SIGSEGV at 0 in
-  `fd_get_completion(async->fd)` with `async->fd` NULL.
+**Do not file.** Possible next step: since #3 shows a real lifetime bug in
+socket asyncs on master, re-check whether these pipe crashes were the same
+class (an async outliving the fd/queue it was created for). Retry with
+`wineserver -k` during pending pipe I/O before giving up.
 
-**Analysis.** All three are a pipe end or async whose fd is already gone
-when teardown reaches it. We have only guarded these paths; **we do not know
-why the fd is NULL** at that point. #3 (dangling weak `async->fd` on
-sockets) may be a related pattern for pipes.
+## Internal evidence
 
-**Steps to reproduce.** `<synthetic program: two processes connected by a
-named pipe with pending overlapped reads, kill one; to be written>`.
-
-**Not known.** The root cause, and whether it needs `wineserver -k` or a
-plain kill.
-
-## Before filing
-
-- [ ] Write the synthetic reproducer; confirm on master. Without a
-      reproduction on master, hold this report.
-- [ ] Try once more to find where `pipe_end->fd` is cleared before destroy.
-- [ ] Clean-room checklist (plan, section 10).
-
-## Internal evidence (do not copy into the report)
-
-- `patches/README.md`, entries for `cyder-wineserver-pipe-end-disconnect-null-fd`,
-  `cyder-wineserver-async-terminate-null-fd` and
-  `cyder-wineserver-free-async-queue-null-fd`.
-- `docs/wineserver-teardown-hardening-cyder008.md`.
-- Seen with MapleStory Classic when leaving the game.
+- `repro/teardown-pipe-job.c`; `patches/README.md` entries for
+  `cyder-wineserver-pipe-end-disconnect-null-fd`,
+  `cyder-wineserver-async-terminate-null-fd`,
+  `cyder-wineserver-free-async-queue-null-fd`;
+  `docs/wineserver-teardown-hardening-cyder008.md`.
+- Bugzilla search "pipe_end_disconnect": nothing.

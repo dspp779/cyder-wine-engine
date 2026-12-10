@@ -1,6 +1,13 @@
 # winemac.drv: window cannot be restored through Accessibility after minimizing (macOS 27)
 
-Queue #14 · S3 · To: Wine Bugzilla · Component: winemac.drv · Draft, not filed
+Queue #14 · S3 · To: Wine Bugzilla · Component: winemac.drv · **Held: not attempted (needs Accessibility permission).**
+
+## Status (2026-12-10)
+
+Not run on master. It needs an Accessibility-permitted tool to set
+`AXMinimized=false` on a Wine window, and the user's OK to grant that
+permission. **Next:** with the user present, minimize a master Wine
+window, restore it through AX, and compare with the Dock.
 
 ## Report text
 
