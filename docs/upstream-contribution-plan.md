@@ -42,9 +42,8 @@ Rules that follow from the policy:
   never offered for inclusion in Wine's tests.
 - **Disclosure (user decision, still open):** whether reports say that AI
   tools helped with the analysis. Recommended: one line saying so.
-- Clean room: before quoting a trace in a Wine bug, make sure it does not
-  come from `+relay` or other debugging of **native Microsoft** DLLs. Traces
-  from builtin Wine DLLs and from the game's own code are fine.
+- Clean room: follow the checklist in section 10, while developing and
+  before every filing.
 
 The English PR dossiers in CyderBits `docs/upstream-prs/` (written before
 this policy) hold most of the evidence for the MapleStory, BlueCG and
@@ -234,7 +233,9 @@ what the change does.
 - **Then the queue in order,** one report at a time. Rows 1 and 2 need no
   other row and have the strongest evidence. File #2 before #3 and #3 before
   #4, because each later report builds on the earlier analysis.
-- After each filing, update the row's status here.
+- Before each filing, run the clean-room checklist (section 10). After it,
+  record the status and link on the
+  [status dashboard](https://claude.ai/artifact/CcNqspoGSWJHUBW9jhCjpP).
 
 ## 8. After filing
 
@@ -254,3 +255,44 @@ what the change does.
 - Bugzilla and open MRs have not been searched for any row.
 - Game behaviour on upstream master has not been tested. "Games" lists where
   we saw each problem on Cyder, not proof that it occurs on upstream Wine.
+
+## 10. Clean-room checklist
+
+Source: Wine's [Clean Room Guidelines](https://gitlab.winehq.org/wine/wine/-/wikis/Clean-Room-Guidelines),
+read 2026-12-10. Re-read the page before each wave, since it can change.
+DXMT and MoltenVK have their own rules (section 0).
+
+### While developing or diagnosing
+
+Any finding may become a report, so these apply from the first debugging
+session, not only at filing time.
+
+- [ ] Do not disassemble or decompile Microsoft code: system DLLs, drivers,
+  redistributables. The rule names Microsoft code. For a game's own code,
+  describe behaviour in a report, not disassembly.
+- [ ] Do not look at Microsoft source code, even if it is published under a
+  licence, such as the C runtime sources that ship with MSVC. Code under MIT
+  or another LGPL-compatible licence is allowed, with attribution.
+- [ ] Do not look at ReactOS code, headers included.
+- [ ] Do not examine debug symbols (PDBs) of Microsoft code.
+- [ ] Do not use `+relay` with native Microsoft DLLs, and avoid debugging
+  with native Microsoft components at all (native `d3dcompiler_47`,
+  `msvcp`/`vcruntime`, `mscoree` and similar overrides).
+- [ ] Do not write a test program that prints an internal Windows table.
+- [ ] Learn what Windows does from a test program run on Windows. MSDN is
+  allowed, with care. If a test program will do, read no Microsoft docs or
+  headers.
+- [ ] When unsure, ask on wine-devel before going further.
+
+### Before filing a Wine report
+
+- [ ] Every trace in the report comes from builtin Wine DLLs or the program's
+  own code, not from native Microsoft DLLs.
+- [ ] No patch, diff or quoted patched code. The root cause is in prose.
+- [ ] Any Windows behaviour cited comes from our own probe on Windows (name
+  the Windows version) or from MSDN.
+- [ ] No account names, tokens, OTPs or local paths.
+- [ ] The AI-assistance disclosure line is present, if the user decided on it
+  (section 0).
+- [ ] The row is marked "Clean-room checked" on the
+  [status dashboard](https://claude.ai/artifact/CcNqspoGSWJHUBW9jhCjpP).
