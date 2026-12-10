@@ -38,6 +38,9 @@ breaking it produced a build or a test result that had to be thrown away.
 - Keep CX26-only patches out of CX25 without ABI review.
 - Do not mix source/build/install trees, prefixes, or wineservers in one test.
 - Do not use destructive git cleanup or overwrite unrelated dirty files.
+- Keep debugging clean-room (Wine's *Clean Room Guidelines*): no disassembly,
+  source or debug symbols of Microsoft code, no ReactOS, no `+relay` on native
+  Microsoft DLLs. Checklist: section 10 of `docs/upstream-contribution-plan.md`.
 
 ## 1. Identify the target
 
