@@ -63,10 +63,14 @@ fire, which stay after the event is released.
 ## In a real application
 
 DXVK on Wine waits on timeline semaphores with short timeouts many times per
-second. With MapleStory Classic (a Unity game) on a CrossOver 26.3 based Wine
-with DXVK and MoltenVK 1.4.2, the game process's port count grows by about 80
-per second and the game stutters until it is restarted. WineD3D and D3DMetal,
-which do not go through Vulkan, show no such growth.
+second. With MapleStory Classic (Taiwan version, a Unity game) on a
+CrossOver 26.3 based Wine with DXVK, the game process's port count grows by
+about 80 per second and the game stutters until it is restarted. WineD3D and
+D3DMetal, which do not go through Vulkan, show no such growth.
+
+We first saw this with the MoltenVK 1.2.10 that comes with CrossOver 26, and
+it is still there after moving to upstream MoltenVK 1.4.2. The same code is on
+MoltenVK's main branch.
 
 ## The fix we use
 
@@ -75,3 +79,9 @@ A Metal registration cannot be cancelled, so our build keeps host waits off it:
 satisfied or the timeout runs out, sleeping about 100 µs between checks. See
 [`patches/cyder-moltenvk-timeline-wait-poll.patch`](../../../../patches/cyder-moltenvk-timeline-wait-poll.patch).
 With it, the port count no longer grows in the game.
+
+## AI assistance
+
+AI tools (Claude and Cursor) assisted throughout this work: the investigation,
+the fix, this program and this README. The results above come from runs on
+our own Macs.
