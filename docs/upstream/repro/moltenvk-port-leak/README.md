@@ -68,6 +68,9 @@ CrossOver 26.3 based Wine with DXVK, the game process's port count grows by
 about 80 per second and the game stutters until it is restarted. WineD3D and
 D3DMetal, which do not go through Vulkan, show no such growth.
 
+To watch this in any app, open Activity Monitor, turn on View > Columns >
+Ports, and watch the app's process while it runs.
+
 We first saw this with the MoltenVK 1.2.10 that comes with CrossOver 26, and
 it is still there after moving to upstream MoltenVK 1.4.2. The same code is on
 MoltenVK's main branch.
