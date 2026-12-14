@@ -50,7 +50,7 @@ Related: #1860 (fixed the listener object leak, not the registration).
 
 ## Internal evidence (do not copy into the issue)
 
-- `repro/metal-listener-ports.m` (the program above).
+- `repro/moltenvk-port-leak/` (the program above, with a README).
 - `main` read 2026-12-10: `MVKSync.mm` `registerWait()` (line ~209) and
   `mvkWaitSemaphores()` (line ~402). `gh` searches for "notifyListener
   leak", "mach port leak", "timeline semaphore leak" found nothing.
