@@ -74,11 +74,33 @@ MoltenVK's main branch.
 
 ## The fix we use
 
-A Metal registration cannot be cancelled, so our build keeps host waits off it:
+A Metal registration cannot be cancelled, so the fix keeps host waits off it:
 `mvkWaitSemaphores()` polls each semaphore's counter value until the wait is
-satisfied or the timeout runs out, sleeping about 100 µs between checks. See
-[`patches/cyder-moltenvk-timeline-wait-poll.patch`](../../../../patches/cyder-moltenvk-timeline-wait-poll.patch).
-With it, the port count no longer grows in the game.
+satisfied or the timeout runs out, sleeping about 100 µs between checks.
+Device-side waits are not changed.
+
+[`moltenvk-timeline-wait-poll.patch`](moltenvk-timeline-wait-poll.patch) in
+this folder is that change as a patch against MoltenVK. It applies cleanly to
+both v1.4.2 and `main` (5189f8de86), where `MVKSync.mm` is the same:
+
+```sh
+cd MoltenVK
+git apply /path/to/moltenvk-timeline-wait-poll.patch
+```
+
+We first built this change into MoltenVK from source
+([`patches/cyder-moltenvk-timeline-wait-poll.patch`](../../../../patches/cyder-moltenvk-timeline-wait-poll.patch),
+written against the MoltenVK in CrossOver 26's source release). Today we ship
+the same logic as a small re-export shim over stock MoltenVK 1.4.2
+([`tools/cyder-mvk-timeline-wait-poll`](../../../../tools/cyder-mvk-timeline-wait-poll)),
+so MoltenVK itself is not rebuilt. The patch in this folder carries the same
+logic, re-indented with tabs to match MoltenVK's style; this exact file was
+checked to apply, not rebuilt.
+
+How we checked it: with the fix in place, the port count of the MapleStory
+Classic process no longer grows during long DXVK sessions. Polling costs a
+little CPU on long waits that do succeed. Another approach would be one
+long-lived listener per semaphore, armed only for values not yet registered.
 
 ## AI assistance
 
