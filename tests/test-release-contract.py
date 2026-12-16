@@ -69,6 +69,10 @@ HISTORICAL_LINES = {
         '版本公告只是變更索引，不是 Cyder 相容性證明。本 PR 不升級 Wine base、不宣稱 CS2 已可玩、不替換使用者 runtime。保留現有 Cyder012 identity，正式打包前需按 repository 發行流程決定新版本識別。':
             "PR3 review record written against Cyder012",
     },
+    "docs/upstream/repro/moltenvk-port-leak/README.md": {
+        "We first saw this with the MoltenVK 1.2.10 that comes with CrossOver 26, and":
+            "Upstream report: MoltenVK version where the leak was first seen",
+    },
     "docs/native-ddraw-path.zh-TW.md": {
         "`CX26.3.0-W11-Cyder013` 新增 `native-ddraw-path-v1`。":
             "Release that introduced the capability",
