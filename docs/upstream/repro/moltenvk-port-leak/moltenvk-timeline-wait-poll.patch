@@ -1,0 +1,97 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+index b15e6b8..db81209 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+@@ -18,6 +18,7 @@
+ 
+ #include "MVKSync.h"
+ #include "MVKFoundation.h"
++#include <thread>
+ 
+ using namespace std;
+ 
+@@ -398,7 +399,10 @@ VkResult mvkWaitForFences(MVKDevice* device,
+ 	return rslt;
+ }
+ 
+-// Create a blocking fence sitter, add it to each semaphore, wait, then remove it.
++// Wait by polling each semaphore's counter value. Host waits do not register
++// MTLSharedEvent listeners, because a -[MTLSharedEvent notifyListener:atValue:block:]
++// registration cannot be cancelled: when the wait times out before the value is
++// reached, the registration (and the Mach port Metal keeps for it) stays alive.
+ VkResult mvkWaitSemaphores(MVKDevice* device,
+ 						   const VkSemaphoreWaitInfo* pWaitInfo,
+ 						   uint64_t timeout) {
+@@ -407,31 +411,52 @@ VkResult mvkWaitSemaphores(MVKDevice* device,
+ 		return device->getConfigurationResult();
+ 	}
+ 
+-	VkResult rslt = VK_SUCCESS;
+ 	bool waitAny = mvkIsAnyFlagEnabled(pWaitInfo->flags, VK_SEMAPHORE_WAIT_ANY_BIT);
+-	bool alreadySignaled = false;
+-	MVKFenceSitter fenceSitter(!waitAny);
+-
+-	for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
+-		if (((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->registerWait(&fenceSitter, pWaitInfo, i) && waitAny) {
+-			// In this case, we don't need to wait.
+-			alreadySignaled = true;
+-			break;
++
++	auto isReached = [&](uint32_t index) -> bool {
++		auto* sem = (MVKTimelineSemaphore*)pWaitInfo->pSemaphores[index];
++		return sem->getCounterValue() >= pWaitInfo->pValues[index];
++	};
++
++	auto isComplete = [&]() -> bool {
++		if (pWaitInfo->semaphoreCount == 0) { return true; }
++		if (waitAny) {
++			for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
++				if (isReached(i)) { return true; }
++			}
++			return false;
+ 		}
+-	}
++		for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
++			if ( !isReached(i) ) { return false; }
++		}
++		return true;
++	};
+ 
+-	bool finished = alreadySignaled || fenceSitter.wait(timeout);
+-	if (device->getConfigurationResult() != VK_SUCCESS) {
+-		rslt = device->getConfigurationResult();
+-	} else if ( !finished ) {
+-		rslt = VK_TIMEOUT;
+-	}
++	if (isComplete()) { return VK_SUCCESS; }
++	if (timeout == 0) { return VK_TIMEOUT; }
+ 
+-	for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++) {
+-		((MVKTimelineSemaphore*)pWaitInfo->pSemaphores[i])->unregisterWait(&fenceSitter);
+-	}
++	const auto start = chrono::steady_clock::now();
++	const bool timed = (timeout != UINT64_MAX);
++	const chrono::nanoseconds budget(timed ? min(timeout, kMVKUndefinedLargeUInt64) : 0);
+ 
+-	return rslt;
++	// About 100 us between checks balances wake-up latency against CPU use.
++	static constexpr chrono::microseconds kPollSlice(100);
++
++	for (;;) {
++		if (device->getConfigurationResult() != VK_SUCCESS) {
++			return device->getConfigurationResult();
++		}
++		if (isComplete()) { return VK_SUCCESS; }
++
++		if (timed) {
++			auto elapsed = chrono::steady_clock::now() - start;
++			if (elapsed >= budget) { return VK_TIMEOUT; }
++			auto remaining = budget - elapsed;
++			this_thread::sleep_for(remaining < kPollSlice ? remaining : kPollSlice);
++		} else {
++			this_thread::sleep_for(kPollSlice);
++		}
++	}
+ }
+ 
+ 

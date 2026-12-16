@@ -1,4 +1,4 @@
-/* Research reproducer for upstream report draft #15 (not for upstream inclusion).
+/* Reproducer for the MoltenVK timeline-wait Mach port leak (see README.md).
  *
  * Mirrors what MoltenVK's mvkWaitSemaphores() does for each wait on a timeline
  * semaphore backed by MTLSharedEvent: a new MTLSharedEventListener, then
