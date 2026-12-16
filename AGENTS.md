@@ -10,7 +10,8 @@ This checkout is `~/ogom/cyder-wine-engine`.
 1. [`docs/incremental-build-and-patches.md`](docs/incremental-build-and-patches.md)
 2. [`docs/engine-development-test-workflow.zh-TW.md`](docs/engine-development-test-workflow.zh-TW.md)
 3. [`patches/README.md`](patches/README.md) (apply order and intent)
-4. The skill for the task (Claude Code does not load skills automatically):
+4. The skill for the task. `.claude/skills` links to `.agents/skills`, so
+   Claude Code offers them; edit skills only under `.agents/skills/`:
 
 | Work | Skill |
 |---|---|
