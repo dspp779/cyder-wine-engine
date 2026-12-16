@@ -17,8 +17,10 @@ This repo keeps **one** rule file for every coding agent.
 |------|------|-------|
 | Codex and other AGENTS.md-aware tools | `AGENTS.md` | Read natively. |
 | Claude Code | `CLAUDE.md` | A one-line `@AGENTS.md` import. Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so this stub must stay. |
+| Claude Code skills | `.claude/skills` | A link to `../.agents/skills`, so Claude Code loads the same skills. Edit skills only under `.agents/skills/`. |
 
 There are no other per-tool files (the Gemini and Cursor stubs were removed).
+CyderBits has the same `CLAUDE.md` import and `.claude/skills` link.
 A tool that does not read `AGENTS.md` by default should be pointed at it in
 that tool's own settings rather than by adding another stub here.
 
