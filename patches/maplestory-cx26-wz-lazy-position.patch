@@ -1,0 +1,373 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -304,6 +304,12 @@ struct cyder_maplestory_file_cache_entry
+     unsigned int readahead_forward_fills;
+     BOOL readahead_have_last_fill;
+     unsigned long long readahead_advises;
++    /* Lazy file position (see cyder_maplestory_position_get). */
++    off_t position;
++    int position_fd;
++    BOOL position_valid;   /* position is the handle's current file position */
++    BOOL position_dirty;   /* the host fd has not been moved there yet */
++    BOOL position_shared;  /* another handle may use the same host fd */
+     unsigned long long profile_tiny_reads;
+     unsigned long long profile_small_reads;
+     unsigned long long profile_large_reads;
+@@ -332,6 +338,11 @@ static struct cyder_maplestory_file_cache_entry
+     cyder_maplestory_file_cache[CYDER_MAPLESTORY_FILE_CACHE_SLOTS];
+ static unsigned long cyder_maplestory_file_cache_age;
+ 
++/* Slot + 1 for each small handle value, 0 when the handle is not cached.  Every
++ * NtReadFile and NtClose looks its handle up, so do not walk all the slots. */
++#define CYDER_MAPLESTORY_FILE_CACHE_INDEX_SIZE 65536
++static unsigned short cyder_maplestory_file_cache_index[CYDER_MAPLESTORY_FILE_CACHE_INDEX_SIZE];
++
+ static struct cyder_maplestory_file_cache_entry *cyder_maplestory_file_cache_find( HANDLE handle );
+ 
+ static BOOL cyder_maplestory_file_cache_enabled(void)
+@@ -515,16 +526,30 @@ static void cyder_maplestory_file_cache_report( const struct cyder_maplestory_fi
+     cyder_maplestory_file_cache_report_profile_sim( entry );
+ }
+ 
++static unsigned short *cyder_maplestory_file_cache_index_ptr( HANDLE handle )
++{
++    ULONG_PTR index = (ULONG_PTR)handle >> 2;
++
++    return index < CYDER_MAPLESTORY_FILE_CACHE_INDEX_SIZE ?
++        &cyder_maplestory_file_cache_index[index] : NULL;
++}
++
+ static void cyder_maplestory_file_cache_clear( struct cyder_maplestory_file_cache_entry *entry )
+ {
++    unsigned short *index = cyder_maplestory_file_cache_index_ptr( entry->handle );
++
++    if (entry->eligible && index) *index = 0;
+     memset( entry, 0, sizeof(*entry) );
+     entry->fd = -1;
+ }
+ 
+ static struct cyder_maplestory_file_cache_entry *cyder_maplestory_file_cache_find( HANDLE handle )
+ {
++    unsigned short *index = cyder_maplestory_file_cache_index_ptr( handle );
+     unsigned int i;
+ 
++    if (index) return *index ? &cyder_maplestory_file_cache[*index - 1] : NULL;
++
+     for (i = 0; i < ARRAY_SIZE(cyder_maplestory_file_cache); i++)
+         if (cyder_maplestory_file_cache[i].eligible &&
+             cyder_maplestory_file_cache[i].handle == handle)
+@@ -631,6 +656,102 @@ static struct cyder_maplestory_file_cache_entry *cyder_maplestory_file_cache_slo
+     return oldest;
+ }
+ 
++/* Lazy file position.
++ *
++ * MapleStory parses WZ files with hundreds of thousands of ReadFile calls of a
++ * few bytes through the file pointer.  Each cached read used to cost two host
++ * lseek calls, far more than the copy itself.  Keep the position of a cached
++ * read-only handle here instead, and move the host fd only when something else
++ * can see it: a read the cache does not serve, a query of another information
++ * class, a duplicated or inheritable handle, an fd given to other code, or the
++ * slot being reused.  All helpers are called with the cache mutex held. */
++static BOOL cyder_maplestory_lazy_position_enabled(void)
++{
++    static int enabled = -1;
++    const char *value;
++
++    if (enabled == -1)
++    {
++        value = getenv( "CYDER_MAPLESTORY_LAZY_POSITION" );
++        enabled = value && (!strcmp( value, "1" ) || !strcmp( value, "true" ));
++    }
++    return enabled == 1;
++}
++
++static void cyder_maplestory_position_flush( struct cyder_maplestory_file_cache_entry *entry )
++{
++    if (entry->position_valid && entry->position_dirty)
++        lseek( entry->position_fd, entry->position, SEEK_SET );
++    entry->position_valid = entry->position_dirty = FALSE;
++}
++
++static off_t cyder_maplestory_position_get( struct cyder_maplestory_file_cache_entry *entry, int fd )
++{
++    off_t position;
++
++    if (entry->position_valid) return entry->position;
++    position = lseek( fd, 0, SEEK_CUR );
++    if (position != (off_t)-1 && !entry->position_shared && cyder_maplestory_lazy_position_enabled())
++    {
++        entry->position = position;
++        entry->position_fd = fd;
++        entry->position_valid = TRUE;
++        entry->position_dirty = FALSE;
++    }
++    return position;
++}
++
++static void cyder_maplestory_position_set( struct cyder_maplestory_file_cache_entry *entry, int fd,
++                                           off_t position )
++{
++    if (entry->position_shared || !cyder_maplestory_lazy_position_enabled())
++    {
++        lseek( fd, position, SEEK_SET );
++        return;
++    }
++    entry->position = position;
++    entry->position_fd = fd;
++    entry->position_valid = entry->position_dirty = TRUE;
++}
++
++/* Move the host fd to the handle's position before other code uses the fd.
++ * With share set, the position stays on the host fd from now on. */
++void cyder_maplestory_file_position_sync( HANDLE handle, BOOL share )
++{
++    struct cyder_maplestory_file_cache_entry *entry;
++
++    if (!cyder_maplestory_file_cache_enabled() || !cyder_maplestory_lazy_position_enabled()) return;
++    pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++    if ((entry = cyder_maplestory_file_cache_find( handle )))
++    {
++        cyder_maplestory_position_flush( entry );
++        if (share) entry->position_shared = TRUE;
++    }
++    pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++}
++
++/* Query (set == FALSE) or set the position without a host call.  Returns FALSE
++ * when the caller has to use the host fd. */
++static BOOL cyder_maplestory_file_position( HANDLE handle, int fd, BOOL set, off_t *position )
++{
++    struct cyder_maplestory_file_cache_entry *entry;
++    BOOL ret = FALSE;
++
++    if (!cyder_maplestory_file_cache_enabled() || !cyder_maplestory_lazy_position_enabled()) return FALSE;
++    pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++    if ((entry = cyder_maplestory_file_cache_find( handle )) && entry->cacheable && !entry->position_shared)
++    {
++        if (!set) ret = (*position = cyder_maplestory_position_get( entry, fd )) != (off_t)-1;
++        else if (*position >= 0)
++        {
++            cyder_maplestory_position_set( entry, fd, *position );
++            ret = TRUE;
++        }
++    }
++    pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++    return ret;
++}
++
+ static BOOL cyder_maplestory_wz_path( const char *unix_name )
+ {
+     const char *extension;
+@@ -646,9 +767,10 @@ static BOOL cyder_maplestory_trace_resource_path( const char *unix_name )
+ }
+ 
+ static void cyder_maplestory_file_cache_register( HANDLE handle, ACCESS_MASK access,
+-                                                  const char *unix_name )
++                                                  ULONG attributes, const char *unix_name )
+ {
+     struct cyder_maplestory_file_cache_entry *entry;
++    unsigned short *index;
+     BOOL cacheable = cyder_maplestory_file_cache_enabled() && cyder_maplestory_wz_path( unix_name ) &&
+             !(access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                         DELETE | WRITE_DAC | WRITE_OWNER));
+@@ -660,9 +782,14 @@ static void cyder_maplestory_file_cache_register( HANDLE handle, ACCESS_MASK acc
+     entry = cyder_maplestory_file_cache_find( handle );
+     if (!entry) entry = cyder_maplestory_file_cache_slot();
+     if (entry->eligible) cyder_maplestory_file_cache_report( entry );
++    /* A reused slot belongs to a handle that is still open. */
++    if (entry->handle != handle) cyder_maplestory_position_flush( entry );
+     cyder_maplestory_file_cache_clear( entry );
+     entry->handle = handle;
+     entry->eligible = TRUE;
++    entry->position_shared = (attributes & OBJ_INHERIT) != 0;
++    if ((index = cyder_maplestory_file_cache_index_ptr( handle )))
++        *index = entry - cyder_maplestory_file_cache + 1;
+     entry->cacheable = cacheable;
+     entry->trace = trace;
+     if (trace) snprintf( entry->path, sizeof(entry->path), "%s", unix_name );
+@@ -768,8 +895,9 @@ static void cyder_maplestory_file_cache_readahead( struct cyder_maplestory_file_
+ /* Return TRUE when a small request was served from, or filled, the adaptive
+  * read-ahead window.  Larger requests and requests crossing a window fall
+  * through to Wine's original read path so large payloads do not pollute the
+- * metadata cache. */
+-static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offset,
++ * metadata cache.  An offset of -1 reads at the file position; with
++ * update_position a served request moves it past the data. */
++static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offset, BOOL update_position,
+                                               void *buffer, ULONG length, ULONG *result )
+ {
+     struct cyder_maplestory_file_cache_entry *entry;
+@@ -804,6 +932,11 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+         pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
+         return FALSE;
+     }
++    if (offset == (off_t)-1 && (offset = cyder_maplestory_position_get( entry, fd )) == (off_t)-1)
++    {
++        pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++        return FALSE;
++    }
+ 
+     if (entry->cache_have_last_request &&
+         offset == entry->cache_last_request_offset + (off_t)entry->cache_last_request_length)
+@@ -825,6 +958,7 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+         if ((size_t)cache_pos <= entry->size && length <= entry->size - cache_pos)
+         {
+             memcpy( buffer, entry->data + cache_pos, length );
++            if (update_position) cyder_maplestory_position_set( entry, fd, offset + length );
+             if (entry->trace) entry->cache_hits++;
+             *result = length;
+             pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
+@@ -833,6 +967,10 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+     }
+ 
+     window_offset = offset & ~(off_t)(window_size - 1);
++    /* A small request across a window boundary: start the window one page
++     * before the request instead of leaving it to the host. */
++    if (offset - window_offset > window_size - length && cyder_maplestory_lazy_position_enabled())
++        window_offset = offset & ~(off_t)(CYDER_MAPLESTORY_FILE_CACHE_MAX_REQUEST - 1);
+     if (window_size == CYDER_MAPLESTORY_FILE_CACHE_MAX_WINDOW &&
+         entry->cache_window_size == CYDER_MAPLESTORY_FILE_CACHE_MIN_WINDOW)
+         upgrade = TRUE;
+@@ -889,6 +1027,7 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+     }
+ 
+     memcpy( buffer, entry->data + cache_pos, length );
++    if (update_position) cyder_maplestory_position_set( entry, fd, offset + length );
+     if (entry->trace) entry->cache_hits++;
+     *result = length;
+     pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
+@@ -5300,7 +5439,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (status == STATUS_SUCCESS)
+     {
+-        cyder_maplestory_file_cache_register( *handle, access, unix_name );
++        cyder_maplestory_file_cache_register( *handle, access, attr->Attributes, unix_name );
+         if (created) io->Information = FILE_CREATED;
+         else switch(disposition)
+         {
+@@ -5668,7 +5807,9 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+     case FilePositionInformation:
+         {
+             FILE_POSITION_INFORMATION *info = ptr;
+-            off_t res = lseek( fd, 0, SEEK_CUR );
++            off_t res;
++            if (needs_close || !cyder_maplestory_file_position( handle, fd, FALSE, &res ))
++                res = lseek( fd, 0, SEEK_CUR );
+             if (res == (off_t)-1) status = errno_to_status( errno );
+             else info->CurrentByteOffset.QuadPart = res;
+         }
+@@ -5705,6 +5846,7 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+                 info->StandardInformation.DeletePending = FALSE; /* FIXME */
+                 info->EaInformation.EaSize = 0;
+                 info->AccessInformation.AccessFlags = 0;  /* FIXME */
++                cyder_maplestory_file_position_sync( handle, FALSE );
+                 info->PositionInformation.CurrentByteOffset.QuadPart = lseek( fd, 0, SEEK_CUR );
+                 info->ModeInformation.Mode = 0;  /* FIXME */
+                 info->AlignmentInformation.AlignmentRequirement = 1;  /* FIXME */
+@@ -5834,10 +5976,13 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+         if (len >= sizeof(FILE_POSITION_INFORMATION))
+         {
+             const FILE_POSITION_INFORMATION *info = ptr;
++            off_t position = info->CurrentByteOffset.QuadPart;
+ 
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+                 return io->Status = status;
+ 
++            if (!needs_close && cyder_maplestory_file_position( handle, fd, TRUE, &position )) break;
++
+             if (lseek( fd, info->CurrentByteOffset.QuadPart, SEEK_SET ) == (off_t)-1)
+                 status = errno_to_status( errno );
+ 
+@@ -6705,31 +6850,19 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+ 
+         if (!needs_close && cyder_maplestory_file_cache_enabled())
+         {
+-            off_t cache_offset;
+-            BOOL update_file_pointer = FALSE;
++            off_t cache_offset = (off_t)-1;  /* the file position */
+ 
+             if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION && offset->QuadPart >= 0)
+-            {
+                 cache_offset = offset->QuadPart;
+-                update_file_pointer = !async_read;
+-            }
+-            else if (!async_read)
+-            {
+-                cache_offset = lseek( unix_handle, 0, SEEK_CUR );
+-                update_file_pointer = cache_offset != (off_t)-1;
+-            }
+-            else
+-                cache_offset = (off_t)-1;
+ 
+-            if (cache_offset != (off_t)-1 &&
+-                cyder_maplestory_file_cache_read( handle, unix_handle, cache_offset,
++            if ((cache_offset != (off_t)-1 || !async_read) &&
++                cyder_maplestory_file_cache_read( handle, unix_handle, cache_offset, !async_read,
+                                                   buffer, length, &total ))
+             {
+-                if (update_file_pointer)
+-                    lseek( unix_handle, cache_offset + total, SEEK_SET );
+                 status = STATUS_SUCCESS;
+                 goto done;
+             }
++            cyder_maplestory_file_position_sync( handle, FALSE );
+         }
+ 
+         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+@@ -8553,6 +8686,7 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
+         OBJECT_HANDLE_FLAG_INFORMATION* p = ptr;
+ 
+         if (len < sizeof(*p)) return STATUS_INVALID_BUFFER_SIZE;
++        if (p->Inherit) cyder_maplestory_file_position_sync( handle, TRUE );
+ 
+         SERVER_START_REQ( set_handle_info )
+         {
+@@ -8597,6 +8731,7 @@ NTSTATUS WINAPI NtSetInformationObject( HANDLE handle, OBJECT_INFORMATION_CLASS
+         OBJECT_HANDLE_FLAG_INFORMATION* p = ptr;
+ 
+         if (len < sizeof(*p)) return STATUS_INVALID_BUFFER_SIZE;
++        if (p->Inherit) cyder_maplestory_file_position_sync( handle, TRUE );
+ 
+         SERVER_START_REQ( set_handle_info )
+         {
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1255,6 +1255,7 @@ NTSTATUS CDECL wine_server_handle_to_fd( HANDLE handle, unsigned int access, int
+ 
+     if (!ret && !needs_close)
+     {
++        cyder_maplestory_file_position_sync( handle, TRUE );
+         if ((*unix_fd = dup(*unix_fd)) == -1) ret = STATUS_TOO_MANY_OPENED_FILES;
+     }
+     return ret;
+@@ -1873,6 +1874,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+ 
+     if (dest) *dest = 0;
+ 
++    /* The new handle shares the host fd and its position. */
++    if (source_process == NtCurrentProcess()) cyder_maplestory_file_position_sync( source, TRUE );
++
+     if ((options & DUPLICATE_CLOSE_SOURCE) && source_process != NtCurrentProcess())
+     {
+         union apc_call call;
+@@ -1970,6 +1974,8 @@ NTSTATUS WINAPI GPT_IMPORT(NtClose)( HANDLE handle )
+     if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+         return STATUS_SUCCESS;
+ 
++    cyder_maplestory_file_cache_remove( handle );
++
+     /* hold fd_cache_mutex to prevent the fd from being added again between the
+      * call to remove_fd_from_cache and close_handle */
+     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -328,6 +328,8 @@ extern void signal_free_thread( TEB *teb );
+ extern void signal_init_process(void);
+ extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
+                                                    BOOL suspend, TEB *teb );
++extern void cyder_maplestory_file_cache_remove( HANDLE handle );
++extern void cyder_maplestory_file_position_sync( HANDLE handle, BOOL share );
+ extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
+ extern void __wine_syscall_dispatcher(void);
+ extern void __wine_syscall_dispatcher_return(void);

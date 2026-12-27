@@ -635,6 +635,14 @@ if [[ "$CX_VERSION" == "26" ]]; then
     # time by CYDER_MAPLESTORY_READAHEAD (Cyder sets it with the WZ cache).
     apply_maplestory_patch "maplestory-cx26-wz-readahead.patch" \
       "dlls/ntdll/unix/file.c" "CYDER_MAPLESTORY_READAHEAD_CHUNK"
+    # Serve tiny cached WZ reads without a host lseek per call; gated at run
+    # time by CYDER_MAPLESTORY_LAZY_POSITION.
+    apply_maplestory_patch "maplestory-cx26-wz-lazy-position.patch" \
+      "dlls/ntdll/unix/file.c" "cyder_maplestory_lazy_position_enabled"
+    # Read the windows of the first hit in the background once loading ends;
+    # gated at run time by CYDER_MAPLESTORY_PREFETCH=<list file>.
+    apply_maplestory_patch "maplestory-cx26-wz-prefetch.patch" \
+      "dlls/ntdll/unix/file.c" "CYDER_MAPLESTORY_PREFETCH_WINDOW"
   fi
 fi
 
