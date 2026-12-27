@@ -1,0 +1,463 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -43,6 +43,7 @@
+ #include <mntent.h>
+ #endif
+ #include <poll.h>
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #ifdef HAVE_SYS_STATVFS_H
+ # include <sys/statvfs.h>
+@@ -310,6 +311,8 @@ struct cyder_maplestory_file_cache_entry
+     BOOL position_valid;   /* position is the handle's current file position */
+     BOOL position_dirty;   /* the host fd has not been moved there yet */
+     BOOL position_shared;  /* another handle may use the same host fd */
++    int prefetch_file;     /* index + 1 in the prefetch file table, -1 when unusable */
++    int prefetch_score;    /* up for a listed window that was in the page cache, down for one that was not */
+     unsigned long long profile_tiny_reads;
+     unsigned long long profile_small_reads;
+     unsigned long long profile_large_reads;
+@@ -892,6 +895,412 @@ static void cyder_maplestory_file_cache_readahead( struct cyder_maplestory_file_
+     entry->readahead_advises++;
+ }
+ 
++/* Prefetch of the windows read after loading.
++ *
++ * After the loading screens MapleStory hardly reads its WZ files until the
++ * first monster is hit.  Then it parses a few large index files on the main
++ * thread: thousands of small windows (about 50 MB) spread over 400 MB.  The
++ * game waits for each window that is not in the host page cache, and reading
++ * ahead only turns that into reading the whole range.
++ *
++ * With CYDER_MAPLESTORY_PREFETCH=<list file> remember the windows filled after
++ * loading ended, and in the next run read just those in the background as soon
++ * as loading ends, so that they are in the page cache when the game needs
++ * them.  The data is discarded; the list only holds hints, tied to the size and
++ * modification time of each file.  Everything shared is protected by the cache
++ * mutex.  The thread has no TEB: it must not use any Wine function. */
++#define CYDER_MAPLESTORY_PREFETCH_WINDOW     CYDER_MAPLESTORY_FILE_CACHE_MIN_WINDOW
++#define CYDER_MAPLESTORY_PREFETCH_PAGE       4096
++#define CYDER_MAPLESTORY_PREFETCH_MAX        16384   /* windows, 128 MB */
++#define CYDER_MAPLESTORY_PREFETCH_HASH       65536
++#define CYDER_MAPLESTORY_PREFETCH_FILES      255
++#define CYDER_MAPLESTORY_PREFETCH_GENERATIONS 5      /* sessions an unused window is kept */
++#define CYDER_MAPLESTORY_PREFETCH_LOAD_FILLS 5000    /* loading reads at least this many */
++#define CYDER_MAPLESTORY_PREFETCH_QUIET_FILLS 100    /* per second, when not loading */
++#define CYDER_MAPLESTORY_PREFETCH_QUIET_TIME 3
++#define CYDER_MAPLESTORY_PREFETCH_REFRESH    30      /* seconds between reads of the list */
++#define CYDER_MAPLESTORY_PREFETCH_LOCKED     (128 * 1024 * 1024)  /* most memory to keep locked */
++#define CYDER_MAPLESTORY_PREFETCH_SLOW_US    40      /* a fill this slow came from the disk */
++#define CYDER_MAPLESTORY_PREFETCH_SCORE_MAX  64      /* at -64 use read-ahead for this handle */
++#define CYDER_MAPLESTORY_PREFETCH_SCORE_MISS 8       /* eight misses in a row, or one in eight */
++
++struct cyder_maplestory_prefetch_file
++{
++    char *path;
++    long long size;
++    long long mtime;
++};
++
++struct cyder_maplestory_prefetch_window
++{
++    unsigned int page;
++    unsigned char file;
++    unsigned char generation;  /* 0: read by the game in this session */
++};
++
++static struct cyder_maplestory_prefetch_file
++    cyder_maplestory_prefetch_files[CYDER_MAPLESTORY_PREFETCH_FILES];
++static unsigned int cyder_maplestory_prefetch_file_count;
++static struct cyder_maplestory_prefetch_window
++    cyder_maplestory_prefetch_windows[2 * CYDER_MAPLESTORY_PREFETCH_MAX];
++static unsigned int cyder_maplestory_prefetch_window_count;
++static unsigned short cyder_maplestory_prefetch_hash[CYDER_MAPLESTORY_PREFETCH_HASH];  /* window + 1 */
++static unsigned int cyder_maplestory_prefetch_fills;
++static unsigned int cyder_maplestory_prefetch_fresh;
++static BOOL cyder_maplestory_prefetch_loaded;  /* the loading screens are over */
++static BOOL cyder_maplestory_prefetch_ready;   /* the listed windows were read */
++
++static const char *cyder_maplestory_prefetch_list(void)
++{
++    static const char *list;
++    static BOOL init;
++
++    if (!init)
++    {
++        list = getenv( "CYDER_MAPLESTORY_PREFETCH" );
++        if (list && list[0] != '/') list = NULL;
++        init = TRUE;
++    }
++    return list;
++}
++
++static int cyder_maplestory_prefetch_add_file( const char *path, long long size, long long mtime )
++{
++    struct cyder_maplestory_prefetch_file *file;
++    unsigned int i;
++
++    for (i = 0; i < cyder_maplestory_prefetch_file_count; i++)
++    {
++        file = &cyder_maplestory_prefetch_files[i];
++        if (file->size == size && file->mtime == mtime && !strcmp( file->path, path )) return i;
++    }
++    if (i == CYDER_MAPLESTORY_PREFETCH_FILES) return -1;
++    file = &cyder_maplestory_prefetch_files[i];
++    if (!(file->path = strdup( path ))) return -1;
++    file->size = size;
++    file->mtime = mtime;
++    cyder_maplestory_prefetch_file_count++;
++    return i;
++}
++
++/* Returns the window, or NULL when it is not in the list (and can't be added). */
++static struct cyder_maplestory_prefetch_window *cyder_maplestory_prefetch_find( unsigned int file,
++                                                                                unsigned int page, BOOL add )
++{
++    unsigned int hash = (page * 2654435761u ^ file * 40503u) % CYDER_MAPLESTORY_PREFETCH_HASH;
++    struct cyder_maplestory_prefetch_window *window;
++
++    while (cyder_maplestory_prefetch_hash[hash])
++    {
++        window = &cyder_maplestory_prefetch_windows[cyder_maplestory_prefetch_hash[hash] - 1];
++        if (window->page == page && window->file == file) return window;
++        hash = (hash + 1) % CYDER_MAPLESTORY_PREFETCH_HASH;
++    }
++    if (!add || cyder_maplestory_prefetch_window_count == ARRAY_SIZE(cyder_maplestory_prefetch_windows))
++        return NULL;
++    window = &cyder_maplestory_prefetch_windows[cyder_maplestory_prefetch_window_count++];
++    cyder_maplestory_prefetch_hash[hash] = cyder_maplestory_prefetch_window_count;
++    window->page = page;
++    window->file = file;
++    window->generation = CYDER_MAPLESTORY_PREFETCH_GENERATIONS;
++    return window;
++}
++
++/* List file: "F size mtime path" lines, each followed by its "W page generation"
++ * lines.  Files that changed since then are left out. */
++static void cyder_maplestory_prefetch_load( const char *list )
++{
++    char line[1200], *path, *end;
++    long long size, mtime;
++    unsigned int page, generation;
++    struct cyder_maplestory_prefetch_window *window;
++    struct stat st;
++    int file = -1, pos;
++    FILE *f;
++
++    if (!(f = fopen( list, "r" ))) return;
++    if (!fgets( line, sizeof(line), f ) || strcmp( line, "cyder-wz-prefetch 1\n" ))
++    {
++        fclose( f );
++        return;
++    }
++    while (fgets( line, sizeof(line), f ))
++    {
++        if (!(end = strchr( line, '\n' ))) break;
++        *end = 0;
++        if (sscanf( line, "F %lld %lld %n", &size, &mtime, &pos ) == 2)
++        {
++            path = line + pos;
++            file = -1;
++            if (cyder_maplestory_wz_path( path ) && !stat( path, &st ) && S_ISREG( st.st_mode ) &&
++                st.st_size == size && st.st_mtime == mtime)
++            {
++                pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++                file = cyder_maplestory_prefetch_add_file( path, size, mtime );
++                pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++            }
++        }
++        else if (file != -1 && sscanf( line, "W %u %u", &page, &generation ) == 2 &&
++                 generation < CYDER_MAPLESTORY_PREFETCH_GENERATIONS)
++        {
++            pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++            if (cyder_maplestory_prefetch_window_count < CYDER_MAPLESTORY_PREFETCH_MAX &&
++                (window = cyder_maplestory_prefetch_find( file, page, TRUE )) && window->generation)
++                window->generation = generation + 1;
++            pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++        }
++    }
++    fclose( f );
++}
++
++static int cyder_maplestory_prefetch_compare( const void *a, const void *b )
++{
++    const struct cyder_maplestory_prefetch_window *wa = a, *wb = b;
++
++    if (wa->file != wb->file) return wa->file < wb->file ? -1 : 1;
++    if (wa->page != wb->page) return wa->page < wb->page ? -1 : 1;
++    return 0;
++}
++
++/* A sorted copy of at most MAX windows, the most recently used generations
++ * first.  With unused set, leave out what the game has read by now. */
++static unsigned int cyder_maplestory_prefetch_copy( struct cyder_maplestory_prefetch_window *copy, BOOL unused )
++{
++    unsigned int i, generation, count = 0;
++
++    pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++    for (generation = unused ? 1 : 0; generation < CYDER_MAPLESTORY_PREFETCH_GENERATIONS; generation++)
++        for (i = 0; i < cyder_maplestory_prefetch_window_count && count < CYDER_MAPLESTORY_PREFETCH_MAX; i++)
++            if (cyder_maplestory_prefetch_windows[i].generation == generation)
++                copy[count++] = cyder_maplestory_prefetch_windows[i];
++    pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++    qsort( copy, count, sizeof(*copy), cyder_maplestory_prefetch_compare );
++    return count;
++}
++
++static void cyder_maplestory_prefetch_save( const char *list,
++                                            const struct cyder_maplestory_prefetch_window *windows,
++                                            unsigned int count )
++{
++    char tmp[PATH_MAX];
++    unsigned int i;
++    BOOL ok;
++    FILE *f;
++
++    if (snprintf( tmp, sizeof(tmp), "%s.%u.tmp", list, (unsigned int)getpid() ) >= sizeof(tmp)) return;
++    if (!(f = fopen( tmp, "w" ))) return;
++    fprintf( f, "cyder-wz-prefetch 1\n" );
++    for (i = 0; i < count; i++)
++    {
++        /* entries of the file table never change once added */
++        const struct cyder_maplestory_prefetch_file *file = &cyder_maplestory_prefetch_files[windows[i].file];
++
++        if (!i || windows[i].file != windows[i - 1].file)
++            fprintf( f, "F %lld %lld %s\n", file->size, file->mtime, file->path );
++        fprintf( f, "W %u %u\n", windows[i].page, windows[i].generation );
++    }
++    ok = !ferror( f );
++    if (fclose( f ) || !ok || rename( tmp, list )) unlink( tmp );
++}
++
++static void cyder_maplestory_prefetch_read( const struct cyder_maplestory_prefetch_window *windows,
++                                            unsigned int count )
++{
++    static char buffer[256 * 1024];
++    unsigned int i, j, end;
++    int fd = -1;
++
++    for (i = 0; i < count; i = j)
++    {
++        if (!i || windows[i].file != windows[i - 1].file)
++        {
++            if (fd != -1) close( fd );
++            fd = open( cyder_maplestory_prefetch_files[windows[i].file].path, O_RDONLY | O_CLOEXEC );
++        }
++        end = windows[i].page + CYDER_MAPLESTORY_PREFETCH_WINDOW / CYDER_MAPLESTORY_PREFETCH_PAGE;
++        for (j = i + 1; j < count && windows[j].file == windows[i].file && windows[j].page <= end; j++)
++        {
++            unsigned int next = windows[j].page + CYDER_MAPLESTORY_PREFETCH_WINDOW / CYDER_MAPLESTORY_PREFETCH_PAGE;
++
++            if (next - windows[i].page > sizeof(buffer) / CYDER_MAPLESTORY_PREFETCH_PAGE) break;
++            end = next;
++        }
++        if (fd != -1)
++            pread( fd, buffer, (size_t)(end - windows[i].page) * CYDER_MAPLESTORY_PREFETCH_PAGE,
++                   (off_t)windows[i].page * CYDER_MAPLESTORY_PREFETCH_PAGE );
++    }
++    if (fd != -1) close( fd );
++}
++
++/* The host drops some of the pages within minutes when memory is short.  Lock the
++ * listed windows that the game has not read yet, the files with the most windows
++ * (the long scans) first, up to a limit; reads through another descriptor are
++ * served from the same pages.  Called again when that set changed, which releases
++ * what was read.  Only the prefetch thread uses this. */
++static void cyder_maplestory_prefetch_lock( const struct cyder_maplestory_prefetch_window *windows,
++                                            unsigned int count )
++{
++    static struct { void *base; size_t size; } views[CYDER_MAPLESTORY_PREFETCH_FILES];
++    static const size_t host_page = 16384;  /* also under Rosetta, where the page size is 4096 */
++    unsigned int counts[CYDER_MAPLESTORY_PREFETCH_FILES] = { 0 };
++    const struct cyder_maplestory_prefetch_file *file;
++    size_t start, end, last, size, locked = 0;
++    unsigned int i, best;
++    struct stat st;
++    char *base;
++    int fd;
++
++    for (i = 0; i < CYDER_MAPLESTORY_PREFETCH_FILES; i++)
++    {
++        if (views[i].base) munmap( views[i].base, views[i].size );  /* unlocks */
++        views[i].base = NULL;
++    }
++    for (i = 0; i < count; i++) counts[windows[i].file]++;
++
++    for (;;)
++    {
++        for (i = 1, best = 0; i < CYDER_MAPLESTORY_PREFETCH_FILES; i++) if (counts[i] > counts[best]) best = i;
++        if (!counts[best]) return;
++        counts[best] = 0;
++
++        file = &cyder_maplestory_prefetch_files[best];
++        if ((fd = open( file->path, O_RDONLY | O_CLOEXEC )) == -1) continue;
++        base = MAP_FAILED;
++        if (!fstat( fd, &st ) && st.st_size == file->size && st.st_mtime == file->mtime && st.st_size)
++            base = mmap( NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0 );
++        close( fd );
++        if (base == MAP_FAILED) continue;
++        size = st.st_size;
++        views[best].base = base;
++        views[best].size = size;
++
++        for (i = 0, last = 0; i < count; i++)
++        {
++            if (windows[i].file != best) continue;
++            start = (size_t)windows[i].page * CYDER_MAPLESTORY_PREFETCH_PAGE;
++            if (start >= size) break;
++            end = min( (start + CYDER_MAPLESTORY_PREFETCH_WINDOW + host_page - 1) & ~(host_page - 1), size );
++            start = max( start & ~(host_page - 1), last );
++            if (start >= end) continue;
++            if (locked + end - start > CYDER_MAPLESTORY_PREFETCH_LOCKED) return;
++            if (mlock( base + start, end - start )) return;
++            locked += end - start;
++            last = end;
++        }
++    }
++}
++
++static void *cyder_maplestory_prefetch_thread( void *arg )
++{
++    const char *list = arg;
++    struct cyder_maplestory_prefetch_window *copy;
++    unsigned int fills, last_fills = 0, fresh, saved_fresh = 0, last_fresh = 0, count, quiet = 0, seconds = 0;
++    unsigned int locked = 0;
++
++    if (!(copy = malloc( CYDER_MAPLESTORY_PREFETCH_MAX * sizeof(*copy) ))) return NULL;
++    cyder_maplestory_prefetch_load( list );
++
++    for (;;)
++    {
++        sleep( 1 );
++        pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++        fills = cyder_maplestory_prefetch_fills;
++        fresh = cyder_maplestory_prefetch_fresh;
++        pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++        quiet = fills - last_fills < CYDER_MAPLESTORY_PREFETCH_QUIET_FILLS ? quiet + 1 : 0;
++        last_fills = fills;
++
++        if (!cyder_maplestory_prefetch_loaded)
++        {
++            if (quiet < CYDER_MAPLESTORY_PREFETCH_QUIET_TIME) continue;
++            pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++            cyder_maplestory_prefetch_loaded = TRUE;
++            pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++            seconds = CYDER_MAPLESTORY_PREFETCH_REFRESH;
++        }
++
++        /* Save soon after a burst: the game often ends without a clean exit. */
++        if (fresh != saved_fresh && fresh == last_fresh)
++        {
++            count = cyder_maplestory_prefetch_copy( copy, FALSE );
++            cyder_maplestory_prefetch_save( list, copy, count );
++            saved_fresh = fresh;
++        }
++        last_fresh = fresh;
++
++        /* Read the list again now and then, the host may have dropped the pages. */
++        if (quiet && ++seconds >= CYDER_MAPLESTORY_PREFETCH_REFRESH)
++        {
++            count = cyder_maplestory_prefetch_copy( copy, TRUE );
++            cyder_maplestory_prefetch_read( copy, count );
++            if (count != locked) cyder_maplestory_prefetch_lock( copy, count );
++            locked = count;
++            pthread_mutex_lock( &cyder_maplestory_file_cache_mutex );
++            cyder_maplestory_prefetch_ready = TRUE;
++            pthread_mutex_unlock( &cyder_maplestory_file_cache_mutex );
++            seconds = 0;
++        }
++    }
++}
++
++/* Called with the cache mutex held for each window fill.  Returns TRUE when the
++ * scan was read in advance, so read-ahead would only fetch the gaps.  *listed
++ * tells whether this very window was. */
++static BOOL cyder_maplestory_prefetch_fill( struct cyder_maplestory_file_cache_entry *entry, int fd,
++                                            off_t offset, size_t size, BOOL *listed )
++{
++    const char *list = cyder_maplestory_prefetch_list();
++    struct cyder_maplestory_prefetch_window *window;
++    char path[PATH_MAX];
++    struct stat st;
++    size_t pos;
++
++    *listed = FALSE;
++    if (!list) return FALSE;
++
++    if (++cyder_maplestory_prefetch_fills == CYDER_MAPLESTORY_PREFETCH_LOAD_FILLS)
++    {
++        pthread_attr_t attr;
++        pthread_t thread;
++        sigset_t all, old;
++
++        /* Wine's signal handlers need a TEB */
++        sigfillset( &all );
++        pthread_sigmask( SIG_BLOCK, &all, &old );
++        pthread_attr_init( &attr );
++        pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
++        pthread_create( &thread, &attr, cyder_maplestory_prefetch_thread, (void *)list );
++        pthread_attr_destroy( &attr );
++        pthread_sigmask( SIG_SETMASK, &old, NULL );
++    }
++    if (!cyder_maplestory_prefetch_loaded) return FALSE;
++
++    if (!entry->prefetch_file)
++    {
++        int file = -1;
++
++        if (fcntl( fd, F_GETPATH, path ) != -1 && strlen( path ) < 1024 && !strchr( path, '\n' ) &&
++            !fstat( fd, &st ))
++            file = cyder_maplestory_prefetch_add_file( path, st.st_size, st.st_mtime );
++        entry->prefetch_file = file == -1 ? -1 : file + 1;
++    }
++    if (entry->prefetch_file == -1) return FALSE;
++
++    *listed = cyder_maplestory_prefetch_ready;
++    for (pos = 0; pos < size; pos += CYDER_MAPLESTORY_PREFETCH_WINDOW)
++    {
++        window = cyder_maplestory_prefetch_find( entry->prefetch_file - 1,
++                                                 (offset + pos) / CYDER_MAPLESTORY_PREFETCH_PAGE, TRUE );
++        if (!window || window->generation == CYDER_MAPLESTORY_PREFETCH_GENERATIONS) *listed = FALSE;
++        if (window && window->generation)
++        {
++            window->generation = 0;
++            cyder_maplestory_prefetch_fresh++;
++        }
++    }
++    return *listed ? entry->prefetch_score > -CYDER_MAPLESTORY_PREFETCH_SCORE_MAX : entry->prefetch_score > 0;
++}
++
+ /* Return TRUE when a small request was served from, or filled, the adaptive
+  * read-ahead window.  Larger requests and requests crossing a window fall
+  * through to Wine's original read path so large payloads do not pollute the
+@@ -905,7 +1314,8 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+     size_t window_size;
+     ssize_t read_size;
+     unsigned long long fill_start = 0, fill_duration = 0;
+-    BOOL upgrade = FALSE;
++    unsigned long long prefetch_start = 0;
++    BOOL upgrade = FALSE, prefetch_listed;
+ 
+     if (!length) return FALSE;
+     if (length > CYDER_MAPLESTORY_FILE_CACHE_MAX_REQUEST)
+@@ -985,9 +1395,19 @@ static BOOL cyder_maplestory_file_cache_read( HANDLE handle, int fd, off_t offse
+     if (entry->trace && (!cyder_maplestory_io_profile_enabled() ||
+                          cyder_maplestory_io_profile_timing_enabled()))
+             fill_start = cyder_maplestory_io_timestamp_us();
+-    cyder_maplestory_file_cache_readahead( entry, fd, window_offset, window_size );
++    if (!cyder_maplestory_prefetch_fill( entry, fd, window_offset, window_size, &prefetch_listed ))
++        cyder_maplestory_file_cache_readahead( entry, fd, window_offset, window_size );
++    if (prefetch_listed) prefetch_start = cyder_maplestory_io_timestamp_us();
+     do read_size = pread( fd, entry->data, window_size, window_offset );
+     while (read_size == -1 && errno == EINTR);
++    /* Once down to the minimum stay there: read-ahead makes the fills fast again. */
++    if (prefetch_listed && entry->prefetch_score > -CYDER_MAPLESTORY_PREFETCH_SCORE_MAX)
++    {
++        if (cyder_maplestory_io_timestamp_us() - prefetch_start > CYDER_MAPLESTORY_PREFETCH_SLOW_US)
++            entry->prefetch_score = max( entry->prefetch_score - CYDER_MAPLESTORY_PREFETCH_SCORE_MISS,
++                                         -CYDER_MAPLESTORY_PREFETCH_SCORE_MAX );
++        else if (entry->prefetch_score < CYDER_MAPLESTORY_PREFETCH_SCORE_MAX) entry->prefetch_score++;
++    }
+     if (read_size <= 0)
+     {
+         entry->size = 0;

@@ -47,12 +47,14 @@ Patch order for the CX26.3 / Wine 11.0 Cyder engine:
 40. `maplestory-cx26-file-cache-adaptive.patch`
 41. `maplestory-cx26-file-cache-capacity.patch`
 42. `maplestory-cx26-wz-readahead.patch`
-43. `maplestory-cx26-io-ring.patch`
-44. `maplestory-cx26-io-ring-arm.patch`
-45. `maplestory-cx26-io-summary.patch`
-46. `maplestory-cx26-io-timeline.patch`
-47. `maplestory-cx26-io-cache-stats.patch`
-48. `maplestory-cx26-section-map-summary.patch`
+43. `maplestory-cx26-wz-lazy-position.patch`
+44. `maplestory-cx26-wz-prefetch.patch`
+45. `maplestory-cx26-io-ring.patch`
+46. `maplestory-cx26-io-ring-arm.patch`
+47. `maplestory-cx26-io-summary.patch`
+48. `maplestory-cx26-io-timeline.patch`
+49. `maplestory-cx26-io-cache-stats.patch`
+50. `maplestory-cx26-section-map-summary.patch`
 
 `w1-win32u-vulkan-soname.patch` is not part of the default patch set. It is a
 special-case build-only fallback for CX26 source trees where `win32u/vulkan.c`
@@ -129,6 +131,38 @@ off. Game test (2026-11-15, DXVK,
 files evicted, one run): first-hit window fills 388 → 108 ms, longest frame
 gap ~1 s → 291 ms. Measurements and the reasoning
 are in CyderBits `docs/games/maplestory/stutter-test-plan.md`.
+
+`maplestory-cx26-wz-lazy-position.patch` (2026-12) removes the host calls from
+cached WZ reads. The first hit parses a WZ index with about 200,000 `ReadFile`
+calls of a few bytes through the file pointer; each cache hit still cost two
+host `lseek` calls (~270 ns each under Rosetta) and a walk over the 512 slots.
+With `CYDER_MAPLESTORY_LAZY_POSITION=1` (needs `CYDER_MAPLESTORY_FILE_CACHE=1`)
+the position of a cached read-only handle is kept in its cache entry and the
+host fd is moved only when something else can see it: a read the cache does not
+serve, `FileAllInformation`, `NtDuplicateObject`, an inheritable handle,
+`wine_server_handle_to_fd`, or slot reuse. A small read that crosses an 8 KiB
+window also starts a new window instead of bypassing the cache. The handle to
+slot table is always on. The patch also adds the `NtClose` call that drops the
+cache entry (the adaptive patch defines the function, but no patch called it, so
+only trees with older leftovers had it). Not covered: another process duplicating the handle
+and then using its file position. Cost per 4-byte read: 0.79 -> 0.24 us.
+
+`maplestory-cx26-wz-prefetch.patch` (2026-12) removes the disk waits of the
+first hit. The hit fills about 5,600 windows (46 MB) spread over 400 MB; the
+read-ahead has to read 200-300 MB for them and the game still waits. With
+`CYDER_MAPLESTORY_PREFETCH=/absolute/list/file` the engine records the 8 KiB
+windows filled after loading ended (3 s below 100 fills/s) and, in the next run,
+one background thread reads just those into the host page cache when loading
+ends. macOS drops some of those pages within minutes when memory is short (109 of
+4,111 after 140 s in the game), so the thread also locks them (`mlock`, the files
+with the most listed windows first, at most 128 MB) until the game has read them,
+and re-reads the rest every 30 s. The list holds offsets only,
+tied to the size and modification time of each WZ file, at most 16,384 windows;
+a changed file is learned again, so the first run after a game update has no
+prefetch. Read-ahead is skipped for listed windows; if they turn out to have
+been evicted the old read-ahead takes over for the rest of the process. The data
+is never handed to the game, so a wrong list costs I/O, never wrong content. The thread has no
+TEB and must not call Wine functions.
 
 The following patches are development-only diagnostics and are not in the
 release patch stack: `maplestory-cx26-io-ring.patch`,
@@ -447,6 +481,8 @@ strings as “already applied”:
 | `maplestory-cx26-file-cache-adaptive.patch` | `CYDER_MAPLESTORY_FILE_CACHE_MIN_WINDOW` (`dlls/ntdll/unix/file.c`) |
 | `maplestory-cx26-file-cache-capacity.patch` | `CYDER_MAPLESTORY_FILE_CACHE_SLOTS 512` (`dlls/ntdll/unix/file.c`) |
 | `maplestory-cx26-wz-readahead.patch` | `CYDER_MAPLESTORY_READAHEAD_CHUNK` (`dlls/ntdll/unix/file.c`) |
+| `maplestory-cx26-wz-lazy-position.patch` | `cyder_maplestory_lazy_position_enabled` (`dlls/ntdll/unix/file.c`) |
+| `maplestory-cx26-wz-prefetch.patch` | `CYDER_MAPLESTORY_PREFETCH_WINDOW` (`dlls/ntdll/unix/file.c`) |
 | `maplestory-cx26-file-cache-fast-hit.patch` | `CYDER_MAPLESTORY_FILE_CACHE_FAST_HIT_MARKER` (`dlls/ntdll/unix/file.c`) |
 | `maplestory-cx26-file-cache-hit-prewarm.patch` | `CYDER_MAPLESTORY_FILE_CACHE_HIT_PREWARM_MARKER` (`dlls/ntdll/unix/file.c`) |
 | `maplestory-cx26-io-cache-stats.patch` | `CYDER_MAPLESTORY_IO_CACHE_STATS` (`dlls/ntdll/unix/file.c`) |

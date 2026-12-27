@@ -54,6 +54,65 @@ assert_contains "$readahead_patch" 'fcntl( fd, F_RDADVISE, &advice );' \
   echo "ASSERT failed: WZ read-ahead must not start threads" >&2
   exit 1
 }
+LAZY_PATCH_FILE="$ROOT/patches/maplestory-cx26-wz-lazy-position.patch"
+[[ -f "$LAZY_PATCH_FILE" ]] || {
+  echo "ASSERT failed: missing WZ lazy file-position patch" >&2
+  exit 1
+}
+assert_contains "$BUILD_SCRIPT" '"dlls/ntdll/unix/file.c" "cyder_maplestory_lazy_position_enabled"' \
+  "WZ lazy position apply should check its marker"
+lazy_line="$(grep -n 'maplestory-cx26-wz-lazy-position.patch' "$ROOT/scripts/build-wine.sh" | head -1 | cut -d: -f1)"
+[[ "$lazy_line" -gt "$readahead_line" ]] || {
+  echo "ASSERT failed: WZ lazy position must apply after the read-ahead patch" >&2
+  exit 1
+}
+assert_contains "$(<"$ROOT/config/engine-release.json")" '"maplestory-cx26-wz-lazy-position.patch"' \
+  "engine-release.json should list the WZ lazy position patch"
+assert_contains "$(<"$ROOT/patches/README.md")" '| `maplestory-cx26-wz-lazy-position.patch` | `cyder_maplestory_lazy_position_enabled`' \
+  "patches/README.md should record the WZ lazy position marker"
+lazy_patch="$(<"$LAZY_PATCH_FILE")"
+assert_contains "$lazy_patch" 'getenv( "CYDER_MAPLESTORY_LAZY_POSITION" )' \
+  "WZ lazy position should be gated by CYDER_MAPLESTORY_LAZY_POSITION"
+# Everything that can see the host fd must move it to the real position first.
+for lazy_sync in \
+  '+                cyder_maplestory_file_position_sync( handle, FALSE );' \
+  '+        cyder_maplestory_file_position_sync( handle, TRUE );' \
+  '+    if (source_process == NtCurrentProcess()) cyder_maplestory_file_position_sync( source, TRUE );' \
+  '+        if (p->Inherit) cyder_maplestory_file_position_sync( handle, TRUE );' \
+  '+    entry->position_shared = (attributes & OBJ_INHERIT) != 0;'; do
+  assert_contains "$lazy_patch" "$lazy_sync" "WZ lazy position should sync the host fd: $lazy_sync"
+done
+PREFETCH_PATCH_FILE="$ROOT/patches/maplestory-cx26-wz-prefetch.patch"
+[[ -f "$PREFETCH_PATCH_FILE" ]] || {
+  echo "ASSERT failed: missing WZ prefetch patch" >&2
+  exit 1
+}
+assert_contains "$BUILD_SCRIPT" '"dlls/ntdll/unix/file.c" "CYDER_MAPLESTORY_PREFETCH_WINDOW"' \
+  "WZ prefetch apply should check its marker"
+prefetch_line="$(grep -n 'maplestory-cx26-wz-prefetch.patch' "$ROOT/scripts/build-wine.sh" | head -1 | cut -d: -f1)"
+[[ "$prefetch_line" -gt "$lazy_line" ]] || {
+  echo "ASSERT failed: WZ prefetch must apply after the lazy position patch" >&2
+  exit 1
+}
+assert_contains "$(<"$ROOT/config/engine-release.json")" '"maplestory-cx26-wz-prefetch.patch"' \
+  "engine-release.json should list the WZ prefetch patch"
+assert_contains "$(<"$ROOT/patches/README.md")" '| `maplestory-cx26-wz-prefetch.patch` | `CYDER_MAPLESTORY_PREFETCH_WINDOW`' \
+  "patches/README.md should record the WZ prefetch marker"
+prefetch_patch="$(<"$PREFETCH_PATCH_FILE")"
+assert_contains "$prefetch_patch" 'getenv( "CYDER_MAPLESTORY_PREFETCH" )' \
+  "WZ prefetch should be gated by CYDER_MAPLESTORY_PREFETCH"
+assert_contains "$prefetch_patch" "if (list && list[0] != '/') list = NULL;" \
+  "WZ prefetch should only accept an absolute list path"
+assert_contains "$prefetch_patch" 'pthread_sigmask( SIG_BLOCK, &all, &old );' \
+  "the WZ prefetch thread has no TEB, so it must block all signals"
+assert_contains "$prefetch_patch" 'st.st_size == size && st.st_mtime == mtime' \
+  "WZ prefetch should ignore the windows of changed files"
+assert_contains "$prefetch_patch" 'if (locked + end - start > CYDER_MAPLESTORY_PREFETCH_LOCKED) return;' \
+  "WZ prefetch must limit the memory it locks"
+assert_contains "$prefetch_patch" 'munmap( views[i].base, views[i].size );  /* unlocks */' \
+  "WZ prefetch must release what the game has read"
+assert_contains "$prefetch_patch" 'rename( tmp, list )' \
+  "WZ prefetch should replace its list atomically"
 [[ -f "$FAST_HIT_PATCH_FILE" ]] || {
   echo "ASSERT failed: missing MapleStory file-cache fast-hit patch (kept for research)" >&2
   exit 1
@@ -118,15 +177,31 @@ if [[ -f "$archive" ]]; then
   for prerequisite in \
     maplestory-cx26-file-cache-adaptive.patch \
     maplestory-cx26-file-cache-capacity.patch \
-    maplestory-cx26-wz-readahead.patch; do
+    maplestory-cx26-wz-readahead.patch \
+    maplestory-cx26-wz-lazy-position.patch \
+    maplestory-cx26-wz-prefetch.patch; do
     patch --forward --batch -s -p1 -d "$tmp/sources/wine" < "$ROOT/patches/$prerequisite"
   done
   grep -Fq 'CYDER_MAPLESTORY_READAHEAD_CHUNK' "$tmp/sources/wine/dlls/ntdll/unix/file.c" || {
     echo "ASSERT failed: WZ read-ahead marker missing after apply" >&2
     exit 1
   }
-  patch --reverse --batch --dry-run -s -p1 -d "$tmp/sources/wine" < "$READAHEAD_PATCH_FILE" || {
-    echo "ASSERT failed: WZ read-ahead does not reverse cleanly" >&2
+  # A closed handle must drop its cache entry: the handle value and the host fd
+  # are reused.  A clean tree had the function but no caller until this patch.
+  grep -Fq '    cyder_maplestory_file_cache_remove( handle );' "$tmp/sources/wine/dlls/ntdll/unix/server.c" || {
+    echo "ASSERT failed: NtClose must remove the handle from the WZ cache" >&2
+    exit 1
+  }
+  grep -Fq 'CYDER_MAPLESTORY_PREFETCH_WINDOW' "$tmp/sources/wine/dlls/ntdll/unix/file.c" || {
+    echo "ASSERT failed: WZ prefetch marker missing after apply" >&2
+    exit 1
+  }
+  patch --reverse --batch -s -p1 -d "$tmp/sources/wine" < "$PREFETCH_PATCH_FILE" || {
+    echo "ASSERT failed: WZ prefetch does not reverse cleanly" >&2
+    exit 1
+  }
+  patch --reverse --batch --dry-run -s -p1 -d "$tmp/sources/wine" < "$LAZY_PATCH_FILE" || {
+    echo "ASSERT failed: WZ lazy position does not reverse cleanly" >&2
     exit 1
   }
   echo "PASS: MapleStory production file-cache patches apply to CX26.3.0"
