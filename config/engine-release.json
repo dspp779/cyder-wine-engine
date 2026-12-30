@@ -39,6 +39,7 @@
     "cyder-winemac-surface-profile.patch",
     "cyder-winemac-missing-order-anchor.patch",
     "cyder-winemac-ax-unminimize.patch",
+    "cyder-winemac-cursor-position-off-main-thread.patch",
     "cyder-kernelbase-disk-free-space-fallback.patch",
     "cyder-wined3d-gl-sm5-feature-level-11.patch",
     "wine-winemac-initialize-style-masks.patch",

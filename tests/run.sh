@@ -33,6 +33,7 @@ tests=(
   test-winemac-hidden-view-context.sh
   test-winemac-missing-order-anchor.sh
   test-winemac-ax-unminimize.sh
+  test-winemac-cursor-position.sh
   test-winemac-gdi-client-view.sh
   test-winemac-surface-profile.sh
   test-winemac-gl-profile-runtime.sh

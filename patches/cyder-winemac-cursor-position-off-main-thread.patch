@@ -1,0 +1,25 @@
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2812,6 +2812,22 @@
+  */
+ int macdrv_get_cursor_position(CGPoint *pos)
+ {
++    /* Ask Quartz directly.  Going through the main thread makes GetCursorPos()
++       wait for whatever AppKit is doing there, such as building the menus for
++       the first key press.  Quartz event locations are already top-down with
++       the origin at the primary screen's top left, which is what
++       flippedMouseLocation: converts to. */
++    if (![NSThread isMainThread])
++    {
++        CGEventRef event = CGEventCreate(NULL);
++        if (event)
++        {
++            *pos = cgpoint_win_from_mac(CGEventGetLocation(event));
++            CFRelease(event);
++            return TRUE;
++        }
++    }
++
+     OnMainThread(^{
+         NSPoint location = [NSEvent mouseLocation];
+         location = [[WineApplicationController sharedController] flippedMouseLocation:location];

@@ -551,6 +551,7 @@ if [[ "$CX_VERSION" == "26" ]]; then
   apply_cyder_patch "$OGOM/patches/cyder-winemac-surface-profile.patch"
   apply_cyder_patch "$OGOM/patches/cyder-winemac-missing-order-anchor.patch"
   apply_cyder_patch "$OGOM/patches/cyder-winemac-ax-unminimize.patch"
+  apply_cyder_patch "$OGOM/patches/cyder-winemac-cursor-position-off-main-thread.patch"
   apply_cyder_patch "$OGOM/patches/cyder-kernelbase-disk-free-space-fallback.patch"
   apply_cyder_patch "$OGOM/patches/cyder-wined3d-gl-sm5-feature-level-11.patch"
   apply_cyder_patch "$OGOM/patches/wine-winemac-initialize-style-masks.patch"

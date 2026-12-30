@@ -625,3 +625,17 @@ delegate to AppKit. No renderer, game settings or driver ABI changes.
 delegation and restored/hidden/minimize-policy cases, and applies through the
 production helper twice before a patch round-trip. Marker:
 `Explicit AX unminimize uses Cocoa's restore path`.
+
+### Cursor position without the main thread
+
+`cyder-winemac-cursor-position-off-main-thread.patch` follows the AX fix. When the
+mouse has not moved for 100 ms, `NtUserGetCursorPos` asks the driver on every
+call, and the driver ran the query on the macOS main thread and waited. A game
+that polls the pointer every frame therefore stopped whenever AppKit was busy.
+The clearest case is the first key press of a session: AppKit checks it against
+the menu bar and builds the Apple menu, 46-130 ms on an M4. Other threads now
+read the location from a Quartz event; the main thread keeps the original path.
+Coordinates are unchanged. `tests/test-winemac-cursor-position.sh` runs the
+patched function from both kinds of thread, with the original as the control.
+It does not remove waits in other driver calls, such as the window-frame update
+MapleStory triggers when it first loses focus. Marker: `Ask Quartz directly`.
