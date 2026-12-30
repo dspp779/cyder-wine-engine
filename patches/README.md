@@ -633,7 +633,7 @@ mouse has not moved for 100 ms, `NtUserGetCursorPos` asks the driver on every
 call, and the driver ran the query on the macOS main thread and waited. A game
 that polls the pointer every frame therefore stopped whenever AppKit was busy.
 The clearest case is the first key press of a session: AppKit checks it against
-the menu bar and builds the Apple menu, 46-130 ms on an M4. Other threads now
+the menu bar and builds the Apple menu, 37-130 ms on an M4. Other threads now
 read the location from a Quartz event; the main thread keeps the original path.
 Coordinates are unchanged. `tests/test-winemac-cursor-position.sh` runs the
 patched function from both kinds of thread, with the original as the control.
