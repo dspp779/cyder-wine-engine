@@ -1,0 +1,114 @@
+# The page interpreter: Mabinogi's slow start under Rosetta
+
+`cyder-pageinterp.so` shortens the start of Mabinogi's client (CyderBits#73) from about
+230 s to 40 s. It is loaded only in that client. No long play session has been tested.
+
+## The problem
+
+Rosetta drops its translation of a 4 KB page when the program writes to it. A program
+that keeps writing to and running code on the same page has the page translated again
+each time, about 19,000 times slower than normal. Before it opens a window, Mabinogi's
+protection sorts name lists with its working variables next to its code, on page
+`0x146A13000`. On Windows this takes no noticeable time.
+
+## What it does
+
+1. A thread watches Rosetta's `com.apple.rosetta.exceptionserver` thread. When that uses more than
+   12% of a core, it samples where the program's threads run, and considers only pages the program
+   may both write and run.
+2. The thread that uses the page takes away its execute permission, on the Mac side
+   only. Rosetta has nothing to translate there, so writes run at full speed. Windows
+   still reports the page as executable and no byte of the program changes.
+3. The next jump into the page raises a fault. The fault handler runs the program in
+   the x86-64 core of [Blink](https://github.com/jart/blink), on the live memory, until 1,500
+   instructions in a row were off the page or 4 million have run in all. It never follows calls into Wine's
+   Mac-side code.
+4. The page is kept only if Rosetta's thread goes quiet. Otherwise it is given back.
+5. A page unused for two seconds gets the protection Wine has on record. The detector ends 60 s later,
+   or after ten minutes if it never took a page.
+
+## When it is on
+
+Under Rosetta, in a 64-bit `client.exe` that has `Mabinogi.exe` in the same folder.
+Other programs do not load the library, and Intel Macs never do.
+
+| Variable | Meaning |
+|---|---|
+| `CYDER_PAGE_INTERP=0` | Off |
+| `CYDER_PAGE_INTERP=<program>.exe` | On for that program instead of Mabinogi |
+| `CYDER_PAGE_INTERP_LOG=<file>` | Append what the detector does to this file |
+| `CYDER_PAGE_INTERP_PAGE=<hex>` | For tests: this page from the start, no detector |
+
+## Files
+
+| Where | What |
+|---|---|
+| `patches/cyder-ntdll-page-interpreter.patch` | Hooks in ntdll's Mac side; no Windows DLL changes |
+| `runtime/page-interpreter/page_interp.c` | Fault handler and detector |
+| `runtime/page-interpreter/blink_host.c` | What Blink's core needs from its surroundings: direct memory access |
+| `runtime/page-interpreter/blink-fixes.patch` | Fixes to Blink's instructions |
+| `scripts/build-cyder-page-interpreter.sh` | Fetches Blink at a pinned commit and builds the library |
+| `tests/test-page-interpreter.sh` | Wiring, patch round-trip, random instructions, edges of the page |
+
+The library contains Blink (ISC) and its decoder (Apache 2.0). Their licenses go into
+`share/licenses/blink/` of the engine.
+
+## Results
+
+Apple M4, macOS 27.2.1, 2027-01-01.
+
+With an account, from the click to the window: about 230 s before, 40 s with the
+interpreter. The second of two attempts logged in, 72 s after the click, and stayed about
+80 s at character creation. The first ended in an account error of unknown cause. Both
+used an experimental build with the same method; **this version has not been used
+with an account.**
+
+This version, without an account (the client then ends by itself):
+
+| Check | Result |
+|---|---|
+| Client's run time | 32 to 39 s with the interpreter, 217 s with `CYDER_PAGE_INTERP=0` |
+| Import table, work page and sort buffer in the game's memory at the end | Identical to a run without the interpreter in 9 of 9 runs |
+| 369 bytes of variables on the page at the end | Identical in 7 of 9 runs; two bytes differed in the first two |
+| 120,000 random instructions, against Rosetta | 0 differences |
+| The four Windows programs below | As expected |
+
+The two differing bytes (`0x146A135E6` and `0x146A135E8`) are not explained. An earlier run without the
+interpreter, with another workaround, also had a different value in the first. The client behaved the same
+in all runs.
+
+## Rules worth keeping
+
+| Rule | Why |
+|---|---|
+| Stay until 1,500 instructions passed off the page | Leaving as soon as the function returns gains almost nothing when the caller is on another page: 421 ms to 370 ms, against 1.9 ms |
+| The thread that uses the page takes it | Done from another thread, Rosetta aborts with `unexpectedly need to EmulateForward` (4 of 4 runs) |
+| Do not take a page that two threads were seen on | Same abort |
+| A nested fault handler returns into `landing()` | Under Rosetta, `siglongjmp` out of a nested handler breaks the process |
+| Compare the bytes in memory on every use of a decoded instruction | The program may change its own code |
+| Keep the decoded instructions | 99% of the instructions run are off the page; without the cache (25 M/s, not 100 M/s) nothing is gained |
+| Answer `cpuid` with the processor's own answer | Blink claims AVX |
+| Leave AVX, x87 and MMX to Rosetta | Their registers are not carried over |
+
+## Limits
+
+- Not tested: playing, a long session, other games, 32-bit programs (never enabled).
+- BlackCipher started after the page was given back, so whether it accepts a page
+  without execute permission is unknown.
+- Two threads on the page that the samples missed can still make Rosetta abort.
+- `GetThreadContext` and `SuspendThread` on an interpreted thread wait up to about 40 ms. Not tested.
+- Most SSE instructions were not compared with Rosetta.
+- `movsxd r32` without REX.W and the flags of a failed `cmpxchg` differ between Rosetta and Blink.
+  Blink follows Intel's manual as I read it; not checked on an Intel machine.
+
+## Programs that need Wine
+
+`tests/fixtures/page-interpreter/` also has four Windows programs. Build them with llvm-mingw, run them with
+`CYDER_PAGE_INTERP=<name>.exe` and compare with `CYDER_PAGE_INTERP=0`.
+
+| Program | Expected |
+|---|---|
+| `safeguards.c`, with `CYDER_PAGE_INTERP_PAGE=146A13000` | Same output on and off, except the time |
+| `detector-test.c` | Page found, used, given back; one write fault |
+| `false-alarm-test.c` | Breakpoints only: the page is refused |
+| `wrong-page-first.c` | The breakpoint page is refused, the second one still taken |

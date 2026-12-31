@@ -1,0 +1,500 @@
+diff --git a/blink/alu.c b/blink/alu.c
+index 973dfc8..2818121 100644
+--- a/blink/alu.c
++++ b/blink/alu.c
+@@ -249,7 +249,8 @@ i64 Neg8(struct Machine *m, u64 x64, u64 y) {
+   u8 x;
+   bool cf, of, af;
+   x = x64;
+-  af = cf = !!x;
++  cf = !!x;
++  af = !!(x & 15);
+   of = x == 0x80;
+   x = ~x + 1;
+   return AluFlags8(m, x, af, of, cf);
+@@ -259,7 +260,8 @@ i64 Neg32(struct Machine *m, u64 x64, u64 y) {
+   u32 x;
+   bool cf, of, af;
+   x = x64;
+-  af = cf = !!x;
++  cf = !!x;
++  af = !!(x & 15);
+   of = x == 0x80000000;
+   x = ~x + 1;
+   return AluFlags32(m, x, af, of, cf);
+@@ -269,7 +271,8 @@ i64 Neg64(struct Machine *m, u64 x64, u64 y) {
+   u64 x;
+   bool cf, of, af;
+   x = x64;
+-  af = cf = !!x;
++  cf = !!x;
++  af = !!(x & 15);
+   of = x == 0x8000000000000000;
+   x = ~x + 1;
+   return AluFlags64(m, x, af, of, cf);
+@@ -294,7 +297,7 @@ i64 Inc32(struct Machine *m, u64 x64, u64 y) {
+   x = x64;
+   z = x + 1;
+   sf = z >> 31;
+-  af = (z & 15) < (y & 15);
++  af = !(z & 15);
+   of = ((z ^ x) & (z ^ 1)) >> 31;
+   return BumpFlags(m, z, af, of, sf);
+ }
+@@ -304,7 +307,7 @@ i64 Inc64(struct Machine *m, u64 x, u64 y) {
+   u32 of, sf, af;
+   z = x + 1;
+   sf = z >> 63;
+-  af = (z & 15) < (y & 15);
++  af = !(z & 15);
+   of = ((z ^ x) & (z ^ 1)) >> 63;
+   return BumpFlags(m, z, af, of, sf);
+ }
+@@ -325,7 +328,7 @@ i64 Inc8(struct Machine *m, u64 x64, u64 y) {
+   x = x64;
+   z = x + 1;
+   sf = z >> 7;
+-  af = (z & 15) < (y & 15);
++  af = !(z & 15);
+   of = ((z ^ x) & (z ^ 1)) >> 7;
+   return BumpFlags(m, z, af, of, sf);
+ }
+@@ -675,7 +678,8 @@ i64 Neg16(struct Machine *m, u64 x64, u64 y) {
+   u16 x;
+   bool cf, of, af;
+   x = x64;
+-  af = cf = !!x;
++  cf = !!x;
++  af = !!(x & 15);
+   of = x == 0x8000;
+   x = ~x + 1;
+   return AluFlags16(m, x, af, of, cf);
+@@ -687,7 +691,7 @@ i64 Inc16(struct Machine *m, u64 x64, u64 y) {
+   x = x64;
+   z = x + 1;
+   sf = z >> 15;
+-  af = (z & 15) < (y & 15);
++  af = !(z & 15);
+   of = ((z ^ x) & (z ^ 1)) >> 15;
+   return BumpFlags(m, z, af, of, sf);
+ }
+diff --git a/blink/alu1.c b/blink/alu1.c
+index 9f10a5a..5a39c47 100644
+--- a/blink/alu1.c
++++ b/blink/alu1.c
+@@ -71,7 +71,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
+   if (Rexw(rde)) {
+     p = GetModrmRegisterWordPointerWrite8(A);
+ #if CAN_64BIT
+-    if (Lock(rde) && !((uintptr_t)p & 7)) {
++    if (Lock(rde)) {
+       u64 x, z;
+       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+       do {
+@@ -92,7 +92,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
+   } else if (!Osz(rde)) {
+     u32 x, z;
+     p = GetModrmRegisterWordPointerWrite4(A);
+-    if (Lock(rde) && !((uintptr_t)p & 3)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+       do {
+         z = Little32(f(m, Little32(x), 0));
+@@ -111,7 +111,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
+     }
+   } else {
+     p = GetModrmRegisterWordPointerWrite2(A);
+-    if (Lock(rde) && !((uintptr_t)p & 1)) {
++    if (Lock(rde)) {
+       u16 x, z;
+       x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+       do {
+diff --git a/blink/alu2.c b/blink/alu2.c
+index 427278d..4bb83a2 100644
+--- a/blink/alu2.c
++++ b/blink/alu2.c
+@@ -96,7 +96,7 @@ void OpAluw(P) {
+   if (Rexw(rde)) {
+     p = GetModrmRegisterWordPointerWrite8(A);
+ #if CAN_64BIT
+-    if (Lock(rde) && !((uintptr_t)p & 7)) {
++    if (Lock(rde)) {
+       u64 x, y, z;
+       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);
+@@ -131,7 +131,7 @@ void OpAluw(P) {
+     if (IsModrmRegister(rde)) {
+       Put32(p + 4, 0);
+     }
+-    if (Lock(rde) && !((uintptr_t)p & 3)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed);
+       y = Little32(y);
+@@ -153,7 +153,7 @@ void OpAluw(P) {
+   } else {
+     u16 x, y, z;
+     p = GetModrmRegisterWordPointerWrite2(A);
+-    if (Lock(rde) && !((uintptr_t)p & 1)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u16) *)q, memory_order_relaxed);
+       y = Little16(y);
+diff --git a/blink/alui.c b/blink/alui.c
+index df28124..8021ebe 100644
+--- a/blink/alui.c
++++ b/blink/alui.c
+@@ -97,7 +97,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
+   switch (RegLog2(rde)) {
+     case 3:
+ #if CAN_64BIT
+-      if (!((uintptr_t)p & 7)) {
++      if (1) {  /* the host does misaligned locked operations itself */
+         u64 x, z;
+         x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+         do {
+@@ -113,7 +113,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
+       UnlockBus(p);
+       break;
+     case 2:
+-      if (!((uintptr_t)p & 3)) {
++      if (1) {  /* the host does misaligned locked operations itself */
+         u32 x, z;
+         x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+         do {
+@@ -128,7 +128,7 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
+       UnlockBus(p);
+       break;
+     case 1:
+-      if (!((uintptr_t)p & 1)) {
++      if (1) {  /* the host does misaligned locked operations itself */
+         u16 x, z;
+         x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+         do {
+diff --git a/blink/bit.c b/blink/bit.c
+index 6159f89..b6c4ee9 100644
+--- a/blink/bit.c
++++ b/blink/bit.c
+@@ -59,6 +59,11 @@ void OpBit(P) {
+     v = MaskAddress(Eamode(rde), ComputeAddress(A) + bitdisp);
+     p = ReserveAddress(m, v, 1 << w, op != 4);
+   }
++  if (Lock(rde) && op >= 5) {  /* atomic against threads that run natively */
++    if (Rexw(rde)) { _Atomic(u64) *a = (_Atomic(u64) *)p; u64 k = (u64)1 << bit, o = op == 5 ? atomic_fetch_or(a, k) : op == 6 ? atomic_fetch_and(a, (u64)~k) : atomic_fetch_xor(a, k); m->flags = SetFlag(m->flags, FLAGS_CF, !!(o & k)); return; }
++    if (!Osz(rde)) { _Atomic(u32) *a = (_Atomic(u32) *)p; u32 k = (u32)1 << bit, o = op == 5 ? atomic_fetch_or(a, k) : op == 6 ? atomic_fetch_and(a, (u32)~k) : atomic_fetch_xor(a, k); m->flags = SetFlag(m->flags, FLAGS_CF, !!(o & k)); return; }
++    { _Atomic(u16) *a = (_Atomic(u16) *)p; u16 k = (u16)1 << bit, o = op == 5 ? atomic_fetch_or(a, k) : op == 6 ? atomic_fetch_and(a, (u16)~k) : atomic_fetch_xor(a, k); m->flags = SetFlag(m->flags, FLAGS_CF, !!(o & k)); return; }
++  }
+   if (Lock(rde))
+     LockBus(p);
+   y = 1;
+diff --git a/blink/cmpxchg.c b/blink/cmpxchg.c
+index 52fa35f..e63aa13 100644
+--- a/blink/cmpxchg.c
++++ b/blink/cmpxchg.c
+@@ -31,12 +31,13 @@ void OpCmpxchgEbAlGb(P) {
+   u8 *p = GetModrmRegisterBytePointerWrite1(A);
+   u8 *q = ByteRexrReg(m, rde);
+   u8 ax = atomic_load_explicit((_Atomic(u8) *)m->ax, memory_order_relaxed);
++  u8 old = Get8(m->ax);
+   atomic_compare_exchange_strong_explicit(
+       (_Atomic(u8) *)p, &ax,
+       atomic_load_explicit((_Atomic(u8) *)q, memory_order_relaxed),
+       memory_order_acq_rel, memory_order_acquire);
+-  Sub8(m, Get8(m->ax), Little8(ax));
+-  atomic_store_explicit((_Atomic(u8) *)m->ax, ax, memory_order_relaxed);
++  Sub8(m, old, Little8(ax));
++  if (Little8(ax) != old) atomic_store_explicit((_Atomic(u8) *)m->ax, ax, memory_order_relaxed);
+ }
+ 
+ static void LockCmpxchgMem32(struct Machine *m, u64 rde, u8 *p) {
+@@ -45,15 +46,14 @@ static void LockCmpxchgMem32(struct Machine *m, u64 rde, u8 *p) {
+   u32 x, z;
+   bool didit;
+   q = RegRexrReg(m, rde);
+-  if (!((uintptr_t)p & 3)) {
++  if (1) {  /* the host does misaligned locked operations itself */
+     x = atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
+     didit = atomic_compare_exchange_strong_explicit(
+         (_Atomic(u32) *)p, &x,
+         atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed),
+         memory_order_acq_rel, memory_order_acquire);
+-    z = Get32(m->ax) - Little32(x);
+-    c = Get32(m->ax) < z;
+-    m->flags = (m->flags & ~(CF | ZF)) | c << FLAGS_CF | !z << FLAGS_ZF;
++    (void)z; (void)c;
++    Sub32(m, Get32(m->ax), Little32(x));
+     if (!didit)
+       Put64(m->ax, Little32(x));
+   } else {
+@@ -76,7 +76,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
+   if (Rexw(rde)) {
+     u64 x;
+ #if CAN_64BIT
+-    if (Lock(rde) && !((uintptr_t)p & 7)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u64) *)m->ax, memory_order_relaxed);
+       atomic_compare_exchange_strong_explicit(
+           (_Atomic(u64) *)p, &x,
+@@ -107,7 +107,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
+       }
+     }
+   } else if (!Osz(rde)) {
+-    if (Lock(rde) && !((uintptr_t)p & 3)) {
++    if (Lock(rde)) {
+       u32 ax =
+           atomic_load_explicit((_Atomic(u32) *)m->ax, memory_order_relaxed);
+       didit = atomic_compare_exchange_strong_explicit(
+@@ -134,7 +134,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
+       Put32(p + 4, 0);
+     }
+   } else {
+-    if (Lock(rde) && !((uintptr_t)p & 1)) {
++    if (Lock(rde)) {
+       u16 ax =
+           atomic_load_explicit((_Atomic(u16) *)m->ax, memory_order_relaxed);
+       atomic_compare_exchange_strong_explicit(
+diff --git a/blink/cpuid.c b/blink/cpuid.c
+index 8bb64b9..702159f 100644
+--- a/blink/cpuid.c
++++ b/blink/cpuid.c
+@@ -134,6 +134,8 @@ void OpCpuid(P) {
+   if (m->trapcpuid) {
+     ThrowSegmentationFault(m, 0);
+   }
++  /* smc_host */ asm volatile("cpuid":"=a"(ax),"=b"(bx),"=c"(cx),"=d"(dx):"0"(Get32(m->ax)),"2"(Get32(m->cx)));
++  Put64(m->ax,ax);Put64(m->bx,bx);Put64(m->cx,cx);Put64(m->dx,dx);return;
+   ax = bx = cx = dx = 0;
+   switch (Get32(m->ax)) {
+     case 0:
+diff --git a/blink/divmul.c b/blink/divmul.c
+index 7998a08..bf2485f 100644
+--- a/blink/divmul.c
++++ b/blink/divmul.c
+@@ -237,7 +237,7 @@ void OpMulRdxRaxEvqpSigned(P) {
+     i64 edxeax = (i64)(i32)Get32(m->ax) * (i32)Load32(p);
+     unsigned of = edxeax != (i32)edxeax;
+     Put64(m->ax, (u32)edxeax);
+-    Put64(m->dx, edxeax >> 32);
++    Put64(m->dx, (u32)(edxeax >> 32));
+     m->flags = SetFlag(m->flags, FLAGS_CF, of);
+     m->flags = SetFlag(m->flags, FLAGS_OF, of);
+   } else {
+diff --git a/blink/flags.c b/blink/flags.c
+index 2be292a..9092c97 100644
+--- a/blink/flags.c
++++ b/blink/flags.c
+@@ -61,8 +61,7 @@ void ImportFlags(struct Machine *m, u64 flags) {
+ u64 ExportFlags(u64 flags) {
+   // iopl is 3 for linux programs (see ResetCpu) and can only be changed
+   // by bare metal code, so it's passed along as is
+-  flags = SetFlag(flags, FLAGS_F1, true);
+-  flags = SetFlag(flags, FLAGS_F0, false);
++  flags = (flags | 1 << FLAGS_VF) & ~((u64)1 << FLAGS_F1 | 1 << FLAGS_KF | 1 << FLAGS_F0);
+   flags = flags & ~((u64)1 << FLAGS_PF);
+   flags |= GetLazyParityBool(flags) << FLAGS_PF;
+   return flags;
+diff --git a/blink/instruction.c b/blink/instruction.c
+index b4f45af..efa1aaa 100644
+--- a/blink/instruction.c
++++ b/blink/instruction.c
+@@ -60,6 +60,7 @@ static int LoadInstructionSlow(struct Machine *m, u64 ip) {
+   i = 4096 - (ip & 4095);
+   STATISTIC(++page_overlaps);
+   if ((addr = LookupAddress2(m, ip, PAGE_XD, 0))) {
++    if (!ReadInstruction(m, addr, i)) return 0;  /* fits: do not touch the next page */
+     if ((toil = LookupAddress2(m, ip + i, PAGE_XD, 0))) {
+       memcpy(copy, addr, i);
+       memcpy(copy + i, toil, 15 - i);
+diff --git a/blink/machine.c b/blink/machine.c
+index 3e35e22..eed1017 100644
+--- a/blink/machine.c
++++ b/blink/machine.c
+@@ -1125,6 +1125,10 @@ static void OpBsf(P) {
+     }
+   } else {
+     op = AluBsf;
++    if (!ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A))) {
++      m->flags = SetFlag(m->flags, FLAGS_ZF, true);  /* destination stays */
++      return;
++    }
+   }
+   Bitscan(A, op);
+ }
+@@ -1141,6 +1145,10 @@ static void OpBsr(P) {
+     }
+   } else {
+     op = AluBsr;
++    if (!ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A))) {
++      m->flags = SetFlag(m->flags, FLAGS_ZF, true);  /* destination stays */
++      return;
++    }
+   }
+   Bitscan(A, op);
+ }
+diff --git a/blink/stack.c b/blink/stack.c
+index 951dbbd..09fc7e1 100644
+--- a/blink/stack.c
++++ b/blink/stack.c
+@@ -107,11 +107,11 @@ static void PushN(P, u64 x, unsigned mode, unsigned osz) {
+ }
+ 
+ void Push(P, u64 x) {
+-  PushN(A, x, Mode(rde), kStackOsz[Osz(rde)][Mode(rde)]);
++  PushN(A, x, Mode(rde), kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)]);
+ }
+ 
+ void OpPushZvq(P) {
+-  int osz = kStackOsz[Osz(rde)][Mode(rde)];
++  int osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   PushN(A, ReadStackWord(RegRexbSrm(m, rde), osz), Mode(rde), osz);
+   if (IsMakingPath(m) && HasLinearMapping() && !Osz(rde)) {
+     Jitter(A,
+@@ -147,13 +147,13 @@ static u64 PopN(P, u16 extra, unsigned osz) {
+ }
+ 
+ u64 Pop(P, u16 extra) {
+-  return PopN(A, extra, kStackOsz[Osz(rde)][Mode(rde)]);
++  return PopN(A, extra, kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)]);
+ }
+ 
+ void OpPopZvq(P) {
+   u64 x;
+   int osz;
+-  osz = kStackOsz[Osz(rde)][Mode(rde)];
++  osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   x = PopN(A, 0, osz);
+   switch (osz) {
+     case 8:
+@@ -175,7 +175,7 @@ void OpPopZvq(P) {
+ }
+ 
+ static void OpCall(P, u64 func) {
+-  PushN(A, m->ip, Mode(rde), kCallOsz[Osz(rde)][Mode(rde)]);
++  PushN(A, m->ip, Mode(rde), kCallOsz[Osz(rde) && !Rexw(rde)][Mode(rde)]);
+   m->ip = func;
+ }
+ 
+@@ -187,7 +187,7 @@ void OpCallJvds(P) {
+ }
+ 
+ static u64 LoadAddressFromMemory(P) {
+-  unsigned osz = kCallOsz[Osz(rde)][Mode(rde)];
++  unsigned osz = kCallOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   return ReadMemWord(GetModrmRegisterWordPointerRead(A, osz), osz);
+ }
+ 
+@@ -218,7 +218,7 @@ void OpJmpEq(P) {
+ void OpEnter(P) {
+   u16 allocsz = (u16)uimm0;
+   u8 nesting = (u8)(uimm0 >> 16);
+-  unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
++  unsigned osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   if (nesting != 0)
+     OpUdImpl(m);
+   Push(A, Get64(m->bp));
+@@ -241,7 +241,7 @@ void OpEnter(P) {
+ }
+ 
+ void OpLeave(P) {
+-  unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
++  unsigned osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   switch (osz) {
+     case 8:
+       Put64(m->sp, Get64(m->bp));
+@@ -301,11 +301,12 @@ relegated void OpRetIw(P) {
+ }
+ 
+ void OpPushEvq(P) {
+-  unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
++  unsigned osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
+   Push(A, ReadMemWord(GetModrmRegisterWordPointerRead(A, osz), osz));
+ }
+ 
+ void OpPopEvq(P) {
+-  unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
+-  WriteMemWord(GetModrmRegisterWordPointerWrite(A, osz), rde, osz, Pop(A, 0));
++  unsigned osz = kStackOsz[Osz(rde) && !Rexw(rde)][Mode(rde)];
++  u64 x = Pop(A, 0);  /* rsp-based destinations use rsp after the pop */
++  WriteMemWord(GetModrmRegisterWordPointerWrite(A, osz), rde, osz, x);
+ }
+diff --git a/blink/string.c b/blink/string.c
+index 5911447..c741428 100644
+--- a/blink/string.c
++++ b/blink/string.c
+@@ -166,11 +166,12 @@ static void StringOp(P, int op) {
+       case STRING_LODS:
+         memmove(m->ax, Load(m, AddressSi(A), n, s[1]), n);
+         AddSi(A, sgn * n);
++        if (RegLog2(rde) == 2) Put64(m->ax, Get32(m->ax));  /* lodsd clears the upper half */
+         break;
+       case STRING_SCAS:
+         kAlu[ALU_SUB][RegLog2(rde)](
+-            m, ReadInt(Load(m, AddressDi(A), n, s[1]), RegLog2(rde)),
+-            ReadInt(m->ax, RegLog2(rde)));
++            m, ReadInt(m->ax, RegLog2(rde)),
++            ReadInt(Load(m, AddressDi(A), n, s[1]), RegLog2(rde)));
+         AddDi(A, sgn * n);
+         stop = (Rep(rde) == 2 && GetFlag(m->flags, FLAGS_ZF)) ||
+                (Rep(rde) == 3 && !GetFlag(m->flags, FLAGS_ZF));
+diff --git a/blink/xadd.c b/blink/xadd.c
+index ae0cfec..d6e80e0 100644
+--- a/blink/xadd.c
++++ b/blink/xadd.c
+@@ -58,7 +58,7 @@ void OpXaddEvqpGvqp(P) {
+   if (Rexw(rde)) {
+     u64 x, y, z;
+ #if CAN_64BIT
+-    if (Lock(rde) && !((uintptr_t)p & 7)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);
+       y = Little64(y);
+@@ -88,7 +88,7 @@ void OpXaddEvqpGvqp(P) {
+     }
+   } else if (!Osz(rde)) {
+     u32 x, y, z;
+-    if (Lock(rde) && !((uintptr_t)p & 3)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed);
+       y = Little32(y);
+@@ -115,7 +115,7 @@ void OpXaddEvqpGvqp(P) {
+     }
+   } else {
+     u16 x, y, z;
+-    if (Lock(rde) && !((uintptr_t)p & 1)) {
++    if (Lock(rde)) {
+       x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+       y = atomic_load_explicit((_Atomic(u16) *)q, memory_order_relaxed);
+       y = Little16(y);
+diff --git a/blink/xchg.c b/blink/xchg.c
+index 31b05a1..28445b1 100644
+--- a/blink/xchg.c
++++ b/blink/xchg.c
+@@ -49,7 +49,7 @@ void OpXchgGvqpEvqp(P) {
+   u8 *p = GetModrmRegisterWordPointerWriteOszRexw(A);
+   if (Rexw(rde)) {
+ #if CAN_64BIT
+-    if (!IsModrmRegister(rde) && !((uintptr_t)p & 7)) {
++    if (!IsModrmRegister(rde)) {
+       atomic_store_explicit(
+           (_Atomic(u64) *)q,
+           atomic_exchange_explicit(
+@@ -75,7 +75,7 @@ void OpXchgGvqpEvqp(P) {
+       UnlockBus(p);
+     }
+   } else if (!Osz(rde)) {
+-    if (!IsModrmRegister(rde) && !((uintptr_t)p & 3)) {
++    if (!IsModrmRegister(rde)) {
+       atomic_store_explicit(
+           (_Atomic(u32) *)q,
+           atomic_exchange_explicit(
+@@ -99,7 +99,7 @@ void OpXchgGvqpEvqp(P) {
+       Write32(p + 4, 0);
+     }
+   } else {
+-    if (!IsModrmRegister(rde) && !((uintptr_t)p & 1)) {
++    if (!IsModrmRegister(rde)) {
+       atomic_store_explicit(
+           (_Atomic(u16) *)q,
+           atomic_exchange_explicit(

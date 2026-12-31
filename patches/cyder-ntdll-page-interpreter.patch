@@ -1,0 +1,205 @@
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2213,7 +2213,80 @@
+ }
+ #endif
+ 
++const struct cyder_page_interp_ops *cyder_page_interp = NULL;
++
++#if defined(__APPLE__) && defined(__x86_64__)
++
++/* does the main program's file name match, ignoring case? */
++static BOOL is_main_program( const UNICODE_STRING *path, const char *name )
++{
++    unsigned int i, len = path->Length / sizeof(WCHAR), name_len = strlen( name );
++    const WCHAR *p;
++
++    if (len <= name_len) return FALSE;
++    p = path->Buffer + len - name_len;
++    if (p[-1] != '\\' && p[-1] != '/') return FALSE;
++    for (i = 0; i < name_len; i++)
++        if (p[i] >= 0x80 || tolower( p[i] ) != tolower( (unsigned char)name[i] )) return FALSE;
++    return TRUE;
++}
++
++/* Mabinogi's client: client.exe in the folder of the launcher, Mabinogi.exe */
++static BOOL is_mabinogi_client( const UNICODE_STRING *path )
++{
++    static const WCHAR prefixW[] = {'\\','?','?','\\'};
++    static const WCHAR launcherW[] = {'M','a','b','i','n','o','g','i','.','e','x','e'};
++    unsigned int dir_len = path->Length / sizeof(WCHAR) - strlen( "client.exe" );
++    WCHAR buffer[MAX_PATH + ARRAY_SIZE(prefixW) + ARRAY_SIZE(launcherW)];
++    FILE_BASIC_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nameW;
++
++    if (!is_main_program( path, "client.exe" ) || dir_len > MAX_PATH || path->Buffer[1] != ':') return FALSE;
++    memcpy( buffer, prefixW, sizeof(prefixW) );
++    memcpy( buffer + ARRAY_SIZE(prefixW), path->Buffer, dir_len * sizeof(WCHAR) );
++    memcpy( buffer + ARRAY_SIZE(prefixW) + dir_len, launcherW, sizeof(launcherW) );
++    nameW.Buffer = buffer;
++    nameW.Length = nameW.MaximumLength = sizeof(prefixW) + dir_len * sizeof(WCHAR) + sizeof(launcherW);
++    InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
++    return !NtQueryAttributesFile( &attr, &info );
++}
++
+ /***********************************************************************
++ *           init_cyder_page_interp
++ *
++ * CYDER_PAGE_INTERP: Mabinogi's client uses cyder-pageinterp.so to get around a
++ * page that Rosetta translates again and again. The variable set to 0 turns it
++ * off, set to a program's file name turns it on for that program instead.
++ */
++static void init_cyder_page_interp(void)
++{
++    static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, cyder_page_prot, cyder_page_restore };
++    const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
++    const struct cyder_page_interp_ops *(*start)( const struct cyder_page_interp_host * );
++    const char *wanted = getenv( "CYDER_PAGE_INTERP" );
++    int translated = 0;
++    size_t size = sizeof(translated);
++    char *name = NULL;
++    void *handle;
++
++    if (!is_machine_64bit( main_image_info.Machine )) return;
++    if (wanted && *wanted ? !is_main_program( path, wanted ) : !is_mabinogi_client( path )) return;
++    if (sysctlbyname( "sysctl.proc_translated", &translated, &size, NULL, 0 ) == -1 || !translated) return;
++
++    if (asprintf( &name, "%s/cyder-pageinterp.so", ntdll_dir ) == -1) return;
++    /* it runs in signal handlers: resolve everything now */
++    if (!(handle = dlopen( name, RTLD_LOCAL | RTLD_NOW )))
++        WARN( "error loading cyder-pageinterp.so: %s\n", dlerror() );
++    else if ((start = dlsym( handle, "cyder_page_interp_start" )))
++        cyder_page_interp = start( &host );
++    free( name );
++}
++
++#endif  /* __APPLE__ && __x86_64__ */
++
++
++/***********************************************************************
+  *           start_main_thread
+  */
+ static void start_main_thread(void)
+@@ -2257,6 +2330,10 @@
+             free(name);
+         }
+     }
++
++#if defined(__APPLE__) && defined(__x86_64__)
++    init_cyder_page_interp();
++#endif
+ 
+     server_init_process_done();
+ }
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2501,6 +2501,8 @@
+     EXCEPTION_RECORD rec = { 0 };
+     struct xcontext context;
+ 
++    if (cyder_page_interp && cyder_page_interp->fault( ucontext, siginfo, NtCurrentTeb() )) return;
++
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+ 
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -326,6 +326,24 @@
+ extern NTSTATUS signal_alloc_thread( TEB *teb );
+ extern void signal_free_thread( TEB *teb );
+ extern void signal_init_process(void);
++
++/* cyder-pageinterp.so; same declarations as runtime/page-interpreter/page_interp.h in cyder-wine-engine */
++#define CYDER_PAGE_INTERP_VERSION 1
++struct cyder_page_interp_host
++{
++    unsigned int version;
++    int  (*page_prot)( void *addr );    /* PROT_* bits the program sees, 0 if not committed */
++    void (*restore)( void *addr );      /* put back the protection Wine has on record */
++};
++struct cyder_page_interp_ops
++{
++    int  (*fault)( ucontext_t *context, siginfo_t *info, void *teb ); /* 1: resume, 0: Wine handles it */
++    void (*protect)( void *base, size_t size, int unix_prot );        /* after every protection change */
++};
++/* NULL unless this process uses it */
++extern const struct cyder_page_interp_ops *cyder_page_interp;
++extern int cyder_page_prot( void *addr );
++extern void cyder_page_restore( void *addr );
+ extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
+                                                    BOOL suspend, TEB *teb );
+ extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1855,6 +1855,7 @@
+     register_view( view );
+     kernel_writewatch_register_range( view, view->base, view->size );
+ 
++    if (cyder_page_interp) cyder_page_interp->protect( base, size, get_unix_prot( vprot ));
+     *view_ret = view;
+     return STATUS_SUCCESS;
+ }
+@@ -1930,7 +1931,7 @@
+  *
+  * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
+  */
+-static inline int mprotect_exec( void *base, size_t size, int unix_prot )
++static inline int do_mprotect_exec( void *base, size_t size, int unix_prot )
+ {
+     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+     {
+@@ -1943,7 +1944,14 @@
+     return mprotect( base, size, unix_prot );
+ }
+ 
++static inline int mprotect_exec( void *base, size_t size, int unix_prot )
++{
++    int ret = do_mprotect_exec( base, size, unix_prot );
++    if (!ret && cyder_page_interp) cyder_page_interp->protect( base, size, unix_prot );
++    return ret;
++}
+ 
++
+ /***********************************************************************
+  *           mprotect_range
+  *
+@@ -2379,7 +2387,10 @@
+     if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
+     {
+         if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
++        {
++            if (cyder_page_interp) cyder_page_interp->protect( host_addr, host_size, prot );
+             return STATUS_SUCCESS;
++        }
+ 
+         switch (errno)
+         {
+@@ -7316,3 +7327,27 @@
+ }
+ 
+ #endif  /* _WIN64 */
++
++
++/***********************************************************************
++ *           cyder_page_prot
++ *
++ * Protection of a page as the program sees it, for cyder-pageinterp.so.
++ */
++int cyder_page_prot( void *addr )
++{
++    BYTE vprot = get_host_page_vprot( ROUND_ADDR( addr, host_page_mask ));
++    return (vprot & VPROT_COMMITTED) ? get_unix_prot( vprot ) : 0;
++}
++
++/***********************************************************************
++ *           cyder_page_restore
++ *
++ * Give a page that cyder-pageinterp.so had taken its recorded protection back.
++ */
++void cyder_page_restore( void *addr )
++{
++    mutex_lock( &virtual_mutex );
++    mprotect_range( ROUND_ADDR( addr, page_mask ), page_size, 0, 0 );
++    mutex_unlock( &virtual_mutex );
++}
