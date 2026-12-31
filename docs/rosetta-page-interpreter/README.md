@@ -73,11 +73,12 @@ This version, without an account (the client then ends by itself):
 | 120,000 random instructions, against Rosetta | 0 differences |
 | The four Windows programs below | As expected |
 
-The bytes that differ belong to one number at `0x146A135E6`. It was 2 in all four original runs.
-With the interpreter it was 0x10000 twice and 0x80 once. It also varies without the interpreter:
-with another workaround it was 4 in one of five runs. Always a single bit, so it looks like
-something that depends on timing, but what it is for is not known. The client behaved the
-same in all runs.
+The bytes that differ belong to one working number at `0x146A135E6`. The client changes it hundreds
+of times, with or without the interpreter, and shifts a single bit through its positions. The
+original left it at 2 in four of four runs; with the interpreter it was left at 0x10000 twice
+and at 0x80 once. The original passes through the same kind of values, and another
+workaround without the interpreter also left a different one (4) in one of five runs. Why it is sometimes
+left at another bit is not known. The client behaved the same in all runs.
 
 ## Rules worth keeping
 
@@ -113,4 +114,4 @@ same in all runs.
 | `safeguards.c`, with `CYDER_PAGE_INTERP_PAGE=146A13000` | Same output on and off, except the time |
 | `detector-test.c` | Page found, used, given back; one write fault |
 | `false-alarm-test.c` | Breakpoints only: the page is refused |
-| `wrong-page-first.c` | The breakpoint page is refused, the second one still taken |
+| `wrong-page-first.c` | The breakpoint page is refused; later rounds take 0 to 20 ms instead of about 1.8 s |
