@@ -67,15 +67,17 @@ This version, without an account (the client then ends by itself):
 
 | Check | Result |
 |---|---|
-| Client's run time | 32 to 39 s with the interpreter, 217 s with `CYDER_PAGE_INTERP=0` |
+| Client's run time | 32 to 39 s with the interpreter, 217 s with `CYDER_PAGE_INTERP=0` (about 249 s with other clients running) |
 | Import table, work page and sort buffer in the game's memory at the end | Identical to a run without the interpreter in 9 of 9 runs |
-| 369 bytes of variables on the page at the end | Identical in 7 of 9 runs; two bytes differed in the first two |
+| 369 bytes of variables on the page at the end | Identical in 6 of 9 runs; one or two bytes differed in the others |
 | 120,000 random instructions, against Rosetta | 0 differences |
 | The four Windows programs below | As expected |
 
-The two differing bytes (`0x146A135E6` and `0x146A135E8`) are not explained. An earlier run without the
-interpreter, with another workaround, also had a different value in the first. The client behaved the same
-in all runs.
+The bytes that differ belong to one number at `0x146A135E6`. It was 2 in all four original runs.
+With the interpreter it was 0x10000 twice and 0x80 once. It also varies without the interpreter:
+with another workaround it was 4 in one of five runs. Always a single bit, so it looks like
+something that depends on timing, but what it is for is not known. The client behaved the
+same in all runs.
 
 ## Rules worth keeping
 
