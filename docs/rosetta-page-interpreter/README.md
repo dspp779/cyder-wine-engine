@@ -91,9 +91,12 @@ After the review fixes (the rules on signals, permissions and freed memory below
 The first run of each was the first start with a new engine in that bottle. The import table, work page and sort
 buffer were identical in the four later runs that were compared; in the first one DLLs were at other addresses. The working
 number above was left at 0x40 in all five runs that were compared, more often than before the fixes (3 of 9).
-No login was made with this version.
 
-With the pause described below added: 32, 33 and 32 s, same memory except for that number. No login either.
+With the pause described below added: 32, 33 and 32 s, same memory except for that number.
+
+The packed engine with the pause (commit `4c31f72`) logged in with an account on its one attempt: page given back
+33 s, window 40 s and login server 72 s after the client started. The right page was the first one tried. It stayed
+connected at character creation for 5 minutes, with BlackCipher running, and was closed normally.
 
 ## Rules worth keeping
 
