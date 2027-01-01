@@ -57,11 +57,12 @@ The library contains Blink (ISC) and its decoder (Apache 2.0). Their licenses go
 
 Apple M4, macOS 27.2.1, 2027-01-01.
 
-With an account, from the click to the window: about 230 s before, 40 s with the
-interpreter. The second of two attempts logged in, 72 s after the click, and stayed about
-80 s at character creation. The first ended in an account error of unknown cause. Both
-used an experimental build with the same method; **this version has not been used
-with an account.**
+With an account, a complete engine built and packed from this version logged in on its one
+attempt: window 40 s and login server 73 s after the client started (before: about 230 s to
+the window). It stayed about 75 s at character creation and was closed normally. The
+detector tried page `0x146A21000` first, gave it back at once, and then kept the right one.
+Of two earlier attempts with an experimental build, one ended in an account error of
+unknown cause and one logged in.
 
 This version, without an account (the client then ends by itself):
 
@@ -72,6 +73,10 @@ This version, without an account (the client then ends by itself):
 | 369 bytes of variables on the page at the end | Identical in 6 of 9 runs; one or two bytes differed in the others |
 | 120,000 random instructions, against Rosetta | 0 differences |
 | The four Windows programs below | As expected |
+
+The packed engine: 32 s with the interpreter, 228 s without, and all four areas identical. Its
+very first start in a bottle took 57 s and had DLLs loaded at other addresses, so that run's tables differ by
+whole 64 KB steps.
 
 The bytes that differ belong to one working number at `0x146A135E6`. The client changes it hundreds
 of times, with or without the interpreter, and shifts a single bit through its positions. The
