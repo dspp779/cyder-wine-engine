@@ -15,6 +15,8 @@ typedef uint64_t u64;
 #include "page_interp.h"
 #include <dlfcn.h>
 static const struct cyder_page_interp_ops *ops;
+static int try_lock( void ) { return 1; }
+static void unlock( void ) { }
 static int page_prot(void *p) { return 7; }
 static void restore(void *p) { mprotect((void *)((long)p & ~4095l), 4096, 7); }
 #define CP ((u8 *)0x146A13000)
@@ -450,7 +452,7 @@ int main(int ac, char **av) {
     mmap(CP - 0x3000, 0x40000, 7, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     setenv("CYDER_PAGE_INTERP_PAGE", "146A13000", 1);
     {
-        static const struct cyder_page_interp_host host = {CYDER_PAGE_INTERP_VERSION, page_prot, restore};
+        static const struct cyder_page_interp_host host = {CYDER_PAGE_INTERP_VERSION, page_prot, restore, try_lock, unlock};
         void *l = dlopen(av[1], RTLD_NOW);
         cyder_page_interp_start_func start =
             l ? (cyder_page_interp_start_func)dlsym(l, "cyder_page_interp_start") : 0;

@@ -57,14 +57,15 @@ The library contains Blink (ISC) and its decoder (Apache 2.0). Their licenses go
 
 Apple M4, macOS 27.2.1, 2027-01-01.
 
-With an account, a complete engine built and packed from this version logged in on its one
+With an account, a complete engine built and packed from the version before the review fixes
+(commit `b7b96c1`) logged in on its one
 attempt: window 40 s and login server 73 s after the client started (before: about 230 s to
 the window). It stayed about 75 s at character creation and was closed normally. The
 detector tried page `0x146A21000` first, gave it back at once, and then kept the right one.
 Of two earlier attempts with an experimental build, one ended in an account error of
 unknown cause and one logged in.
 
-This version, without an account (the client then ends by itself):
+That version, without an account (the client then ends by itself):
 
 | Check | Result |
 |---|---|
@@ -85,6 +86,11 @@ and at 0x80 once. The original passes through the same kind of values, and anoth
 workaround without the interpreter also left a different one (4) in one of five runs. Why it is sometimes
 left at another bit is not known. The client behaved the same in all runs.
 
+After the review fixes (the rules on signals, permissions and freed memory below) the client without an account ran
+36, 31 and 31 s, without a crash or a give-up. The import table, work page and sort buffer were identical in two
+runs; the first was the first start of the bottle, with DLLs at other addresses. The working number
+above was left at another value in all three. No login was made with this version.
+
 ## Rules worth keeping
 
 | Rule | Why |
@@ -92,6 +98,11 @@ left at another bit is not known. The client behaved the same in all runs.
 | Stay until 1,500 instructions passed off the page | Leaving as soon as the function returns gains almost nothing when the caller is on another page: 421 ms to 370 ms, against 1.9 ms |
 | The thread that uses the page takes it | Done from another thread, Rosetta aborts with `unexpectedly need to EmulateForward` (4 of 4 runs) |
 | Do not take a page that two threads were seen on | Same abort |
+| Number each request to take a page, and let only the thread it names answer | Wine blocks the signal during server calls, so it can arrive when another page is being tried. Without the check, `takeover.c late` ended in the same abort in one of two runs |
+| Take the page while holding Wine's memory lock | Otherwise Wine can change its protection at the same moment and undo it |
+| Change protections around the page, never with execute permission on it first | Another thread could start to run on it in between |
+| Forget the page when the program frees it | The address can belong to something else later |
+| Give the page back when the trap flag is set | Only the processor can raise the single-step exception |
 | A nested fault handler returns into `landing()` | Under Rosetta, `siglongjmp` out of a nested handler breaks the process |
 | Compare the bytes in memory on every use of a decoded instruction | The program may change its own code |
 | Keep the decoded instructions | 99% of the instructions run are off the page; without the cache (25 M/s, not 100 M/s) nothing is gained |

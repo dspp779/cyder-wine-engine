@@ -20,8 +20,8 @@
 
 // #define HAVE_FORK
 #define HAVE_SYNC
-#define HAVE_DUP3
-#define HAVE_PIPE2
+/* #undef HAVE_DUP3 -- needs a newer macOS than 10.15 */
+/* #undef HAVE_PIPE2 -- needs a newer macOS than 10.15 */
 // #define HAVE_WAIT4
 #define HAVE_SYSCTL
 // #define HAVE_INT128
@@ -69,7 +69,7 @@
 #define HAVE_SOCKATMARK
 // #define HAVE_GETCPU
 // #define HAVE_SCHED_GETCPU
-#define HAVE_PTHREAD_CPU_NUMBER_NP
+/* #undef HAVE_PTHREAD_CPU_NUMBER_NP -- needs a newer macOS than 10.15 */
 
 // defined if the c library's fma() and fmaf() are correctly fused. when
 // they aren't (e.g. newlib on cygwin), blink uses the ones in blink/fma.c

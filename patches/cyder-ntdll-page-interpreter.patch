@@ -1,6 +1,6 @@
 --- a/dlls/ntdll/unix/loader.c
 +++ b/dlls/ntdll/unix/loader.c
-@@ -2213,7 +2213,80 @@
+@@ -2213,7 +2213,84 @@
  }
  #endif
  
@@ -27,13 +27,15 @@
 +{
 +    static const WCHAR prefixW[] = {'\\','?','?','\\'};
 +    static const WCHAR launcherW[] = {'M','a','b','i','n','o','g','i','.','e','x','e'};
-+    unsigned int dir_len = path->Length / sizeof(WCHAR) - strlen( "client.exe" );
++    unsigned int dir_len;
 +    WCHAR buffer[MAX_PATH + ARRAY_SIZE(prefixW) + ARRAY_SIZE(launcherW)];
 +    FILE_BASIC_INFORMATION info;
 +    OBJECT_ATTRIBUTES attr;
 +    UNICODE_STRING nameW;
 +
-+    if (!is_main_program( path, "client.exe" ) || dir_len > MAX_PATH || path->Buffer[1] != ':') return FALSE;
++    if (!is_main_program( path, "client.exe" ) || path->Buffer[1] != ':') return FALSE;
++    dir_len = path->Length / sizeof(WCHAR) - strlen( "client.exe" );
++    if (dir_len > MAX_PATH) return FALSE;
 +    memcpy( buffer, prefixW, sizeof(prefixW) );
 +    memcpy( buffer + ARRAY_SIZE(prefixW), path->Buffer, dir_len * sizeof(WCHAR) );
 +    memcpy( buffer + ARRAY_SIZE(prefixW) + dir_len, launcherW, sizeof(launcherW) );
@@ -52,7 +54,8 @@
 + */
 +static void init_cyder_page_interp(void)
 +{
-+    static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, cyder_page_prot, cyder_page_restore };
++    static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, cyder_page_prot, cyder_page_restore,
++                                                        cyder_page_try_lock, cyder_page_unlock };
 +    const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
 +    const struct cyder_page_interp_ops *(*start)( const struct cyder_page_interp_host * );
 +    const char *wanted = getenv( "CYDER_PAGE_INTERP" );
@@ -62,6 +65,7 @@
 +    void *handle;
 +
 +    if (!is_machine_64bit( main_image_info.Machine )) return;
++    if (wanted && !strcmp( wanted, "0" )) return;
 +    if (wanted && *wanted ? !is_main_program( path, wanted ) : !is_mabinogi_client( path )) return;
 +    if (sysctlbyname( "sysctl.proc_translated", &translated, &size, NULL, 0 ) == -1 || !translated) return;
 +
@@ -81,7 +85,7 @@
   *           start_main_thread
   */
  static void start_main_thread(void)
-@@ -2257,6 +2330,10 @@
+@@ -2257,6 +2334,10 @@
              free(name);
          }
      }
@@ -105,77 +109,112 @@
  
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -326,6 +326,24 @@
+@@ -326,6 +326,30 @@
  extern NTSTATUS signal_alloc_thread( TEB *teb );
  extern void signal_free_thread( TEB *teb );
  extern void signal_init_process(void);
 +
 +/* cyder-pageinterp.so; same declarations as runtime/page-interpreter/page_interp.h in cyder-wine-engine */
-+#define CYDER_PAGE_INTERP_VERSION 1
++#define CYDER_PAGE_INTERP_VERSION 2
 +struct cyder_page_interp_host
 +{
 +    unsigned int version;
 +    int  (*page_prot)( void *addr );    /* PROT_* bits the program sees, 0 if not committed */
 +    void (*restore)( void *addr );      /* put back the protection Wine has on record */
++    int  (*try_lock)( void );           /* Wine's memory lock, which it holds for every change; 0 if busy */
++    void (*unlock)( void );
 +};
 +struct cyder_page_interp_ops
 +{
 +    int  (*fault)( ucontext_t *context, siginfo_t *info, void *teb ); /* 1: resume, 0: Wine handles it */
-+    void (*protect)( void *base, size_t size, int unix_prot );        /* after every protection change */
++    int  (*protect)( void *base, size_t size, int unix_prot );        /* instead of mprotect() */
++    void (*mapped)( void *base, size_t size, int unix_prot );         /* after memory was mapped */
++    void (*unmapped)( void *base, size_t size );                      /* before it is freed */
 +};
 +/* NULL unless this process uses it */
 +extern const struct cyder_page_interp_ops *cyder_page_interp;
 +extern int cyder_page_prot( void *addr );
 +extern void cyder_page_restore( void *addr );
++extern int cyder_page_try_lock(void);
++extern void cyder_page_unlock(void);
  extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
                                                     BOOL suspend, TEB *teb );
  extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -1855,6 +1855,7 @@
+@@ -1706,6 +1706,7 @@
+ 
+     assert( !((UINT_PTR)start & host_page_mask) );
+     size = ROUND_SIZE( 0, size, host_page_mask );
++    if (cyder_page_interp) cyder_page_interp->unmapped( start, size );
+ 
+     if (!(size = unmap_area_above_user_limit( start, size ))) return;
+ 
+@@ -1855,6 +1856,7 @@
      register_view( view );
      kernel_writewatch_register_range( view, view->base, view->size );
  
-+    if (cyder_page_interp) cyder_page_interp->protect( base, size, get_unix_prot( vprot ));
++    if (cyder_page_interp) cyder_page_interp->mapped( base, size, get_unix_prot( vprot ));
      *view_ret = view;
      return STATUS_SUCCESS;
  }
-@@ -1930,7 +1931,7 @@
-  *
-  * Wrapper for mprotect, adds PROT_EXEC if forced by force_exec_prot
-  */
--static inline int mprotect_exec( void *base, size_t size, int unix_prot )
-+static inline int do_mprotect_exec( void *base, size_t size, int unix_prot )
- {
-     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
-     {
-@@ -1943,7 +1944,14 @@
-     return mprotect( base, size, unix_prot );
+@@ -1925,6 +1927,13 @@
  }
  
-+static inline int mprotect_exec( void *base, size_t size, int unix_prot )
-+{
-+    int ret = do_mprotect_exec( base, size, unix_prot );
-+    if (!ret && cyder_page_interp) cyder_page_interp->protect( base, size, unix_prot );
-+    return ret;
-+}
  
++/* cyder-pageinterp.so keeps its page without execute permission */
++static inline int cyder_mprotect( void *base, size_t size, int unix_prot )
++{
++    if (cyder_page_interp) return cyder_page_interp->protect( base, size, unix_prot );
++    return mprotect( base, size, unix_prot );
++}
 +
  /***********************************************************************
-  *           mprotect_range
+  *           mprotect_exec
   *
-@@ -2379,7 +2387,10 @@
+@@ -1935,12 +1944,12 @@
+     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
+     {
+         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
+-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
++        if (!cyder_mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
+         /* exec + write may legitimately fail, in that case fall back to write only */
+         if (!(unix_prot & PROT_WRITE)) return -1;
+     }
+ 
+-    return mprotect( base, size, unix_prot );
++    return cyder_mprotect( base, size, unix_prot );
+ }
+ 
+ 
+@@ -2379,7 +2388,10 @@
      if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
      {
          if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
 +        {
-+            if (cyder_page_interp) cyder_page_interp->protect( host_addr, host_size, prot );
++            if (cyder_page_interp) cyder_page_interp->mapped( host_addr, host_size, prot );
              return STATUS_SUCCESS;
 +        }
  
          switch (errno)
          {
-@@ -7316,3 +7327,27 @@
+@@ -2476,6 +2488,7 @@
+     }
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
++    if (cyder_page_interp && host_start < host_end) cyder_page_interp->unmapped( host_start, host_end - host_start );
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+@@ -2563,6 +2576,7 @@
+ 
+     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+     set_page_vprot( view->base, view->size, 0 );
++    if (cyder_page_interp) cyder_page_interp->unmapped( view->base, view->size );
+     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -7316,3 +7330,47 @@
  }
  
  #endif  /* _WIN64 */
@@ -189,7 +228,10 @@
 +int cyder_page_prot( void *addr )
 +{
 +    BYTE vprot = get_host_page_vprot( ROUND_ADDR( addr, host_page_mask ));
-+    return (vprot & VPROT_COMMITTED) ? get_unix_prot( vprot ) : 0;
++    int prot = (vprot & VPROT_COMMITTED) ? get_unix_prot( vprot ) : 0;
++
++    if (force_exec_prot && (prot & PROT_READ)) prot |= PROT_EXEC;
++    return prot;
 +}
 +
 +/***********************************************************************
@@ -200,6 +242,23 @@
 +void cyder_page_restore( void *addr )
 +{
 +    mutex_lock( &virtual_mutex );
-+    mprotect_range( ROUND_ADDR( addr, page_mask ), page_size, 0, 0 );
++    /* the program may have freed it, and the address can belong to somebody else now */
++    if (find_view( ROUND_ADDR( addr, page_mask ), page_size ))
++        mprotect_range( ROUND_ADDR( addr, page_mask ), page_size, 0, 0 );
 +    mutex_unlock( &virtual_mutex );
++}
++
++/***********************************************************************
++ *           cyder_page_try_lock
++ *
++ * For a signal handler of cyder-pageinterp.so, which must not wait for the lock.
++ */
++int cyder_page_try_lock(void)
++{
++    return !pthread_mutex_trylock( &virtual_mutex );
++}
++
++void cyder_page_unlock(void)
++{
++    pthread_mutex_unlock( &virtual_mutex );
 +}

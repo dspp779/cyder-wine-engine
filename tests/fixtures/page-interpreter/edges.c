@@ -19,6 +19,8 @@
 static const struct cyder_page_interp_ops *ops;
 static _Atomic int restored;
 
+static int try_lock( void ) { return 1; }
+static void unlock( void ) { }
 static int page_prot( void *addr ) { return PROT_READ | PROT_WRITE | PROT_EXEC; }
 
 static void restore( void *addr )
@@ -57,7 +59,7 @@ static void *thread_main( void *arg )
 
 int main( int argc, char **argv )
 {
-    static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, page_prot, restore };
+    static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, page_prot, restore, try_lock, unlock };
     static const uint8_t return_42[] = { 0xb8, 42, 0, 0, 0, 0xc3 };
     struct sigaction action = { 0 };
     pthread_t threads[THREADS];

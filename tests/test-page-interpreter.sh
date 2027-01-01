@@ -28,7 +28,8 @@ interface() {
 diff <(interface "$HEADER") <(interface "$PATCH") || fail "page_interp.h and the patch declare different interfaces"
 
 # Off unless it is Mabinogi's client, or a program named by the variable, under Rosetta.
-for text in 'CYDER_PAGE_INTERP" )' 'is_mabinogi_client( path )' 'sysctl.proc_translated' 'RTLD_LOCAL | RTLD_NOW'; do
+for text in 'CYDER_PAGE_INTERP" )' 'is_mabinogi_client( path )' 'sysctl.proc_translated' 'RTLD_LOCAL | RTLD_NOW' \
+    'cyder_page_interp->unmapped( start, size )' 'return cyder_page_interp->protect( base, size, unix_prot )'; do
   grep -Fq "$text" "$PATCH" || fail "patch lacks: $text"
 done
 
@@ -74,7 +75,7 @@ if ! arch -x86_64 /usr/bin/true 2>/dev/null || [[ "$(arch -x86_64 /usr/sbin/sysc
   echo "PASS page interpreter wiring and library; SKIP running it: no Rosetta"
   exit 0
 fi
-for name in fuzz edges; do
+for name in fuzz edges takeover; do
   /usr/bin/clang -arch x86_64 -O2 -w -I"$ROOT/runtime/page-interpreter" "$FIXTURES/$name.c" -o "$TMP_DIR/$name"
 done
 "$TMP_DIR/edges" "$LIBRARY" || fail "edges of the page"
@@ -82,9 +83,12 @@ pids=()
 for seed in 1 2 3; do
   "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$seed.log" & pids+=("$!")
 done
+for mode in fixed freed late; do
+  "$TMP_DIR/takeover" "$LIBRARY" "$mode" >"$TMP_DIR/takeover-$mode.log" 2>&1 & pids+=("$!")
+done
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-cat "$TMP_DIR"/fuzz-*.log
-[[ "$status" == 0 ]] || fail "the interpreter and Rosetta disagree"
+cat "$TMP_DIR"/fuzz-*.log "$TMP_DIR"/takeover-*.log
+[[ "$status" == 0 ]] || fail "the interpreter and Rosetta disagree, or a page was not taken and given back properly"
 
-echo "PASS page interpreter: wiring, round-trip, library, edges and random instructions"
+echo "PASS page interpreter: wiring, round-trip, library, edges, taking pages and random instructions"

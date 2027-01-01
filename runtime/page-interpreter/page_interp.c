@@ -69,9 +69,11 @@ static struct System blink_system;
 static int log_fd = -1;
 
 static _Atomic uintptr_t taken_page;    /* the page without execute permission, or 0 */
+static _Atomic uintptr_t released_page; /* the last page that was given back */
 static _Atomic uintptr_t unusable_page; /* the last page we could not run */
 static _Atomic long visits;
-static uintptr_t image_start, image_end; /* the module around the page: known to be the program's code */
+static _Atomic int inside;              /* threads in handle_fault() */
+static _Atomic uintptr_t image_start, image_end; /* the module around the page: known to be the program's code */
 
 static void say( const char *format, ... )
 {
@@ -160,6 +162,22 @@ static struct thread *get_thread( void *teb )
     return NULL;
 }
 
+/* Give back the memory of all threads once no thread can be using it. New ones
+ * come in only while a page is taken. */
+static bool free_threads( void )
+{
+    int i;
+
+    if (taken_page || inside) return false;
+    for (i = 0; i < MAX_THREADS; i++)
+    {
+        if (threads[i].decoded) munmap( threads[i].decoded, DECODED_COUNT * sizeof(struct decoded) );
+        threads[i].decoded = NULL;
+        threads[i].teb = NULL;
+    }
+    return true;
+}
+
 
 /***********************************************************************
  *           Interpreter
@@ -169,7 +187,7 @@ static struct thread *get_thread( void *teb )
     X(ax,rax) X(cx,rcx) X(dx,rdx) X(bx,rbx) X(sp,rsp) X(bp,rbp) X(si,rsi) X(di,rdi) \
     X(r8,r8) X(r9,r9) X(r10,r10) X(r11,r11) X(r12,r12) X(r13,r13) X(r14,r14) X(r15,r15)
 
-/* CF PF AF ZF SF DF OF and ID; TF is not carried in */
+/* CF PF AF ZF SF DF OF and ID. A thread with TF set is never interpreted. */
 #define FLAGS_MASK 0x200cd5ull
 #define FLAG_TF    0x100
 
@@ -289,11 +307,21 @@ static inline bool is_program_code( struct thread *t, u64 pc )
     return true;
 }
 
-/* We cannot run this page: give it back to Rosetta. The detector will not try it again. */
-static void give_up( uintptr_t page, const char *reason, u64 ip )
+/* Stop using the page. False if somebody else did already, or if the memory is gone:
+ * then its protection is not ours to restore. */
+static bool release( uintptr_t page )
 {
-    unusable_page = page;
-    taken_page = 0;
+    uintptr_t expected = page;
+
+    released_page = page;
+    return atomic_compare_exchange_strong( &taken_page, &expected, 0 );
+}
+
+/* Give the page back to Rosetta. If we cannot run it at all, the detector will not try it again. */
+static void give_up( uintptr_t page, const char *reason, u64 ip, bool for_good )
+{
+    if (for_good) unusable_page = page;
+    if (!release( page )) return;
     host.restore( (void *)page );
     say( "gave up on page %lx at %lx: %s\n", page, (long)ip, reason );
 }
@@ -359,34 +387,20 @@ static bool redirect_nested_fault( ucontext_t *context, const siginfo_t *info, v
     return false;
 }
 
-static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
+static int interpret( ucontext_t *context, siginfo_t *info, void *teb, uintptr_t page )
 {
-    static _Atomic int retries;
-    const uintptr_t page = taken_page, ip = context->uc_mcontext->__ss.__rip, addr = (uintptr_t)info->si_addr;
-    /* the jump to an instruction failed, or an instruction reaches into the next page */
-    const bool is_fetch = ip == addr || (addr % PAGE == 0 && addr - ip < 15);
-    struct thread *t;
+    const uintptr_t ip = context->uc_mcontext->__ss.__rip;
+    const char *volatile failure = NULL;
     volatile int resume = 1;
+    struct thread *t;
     sigset_t faults, old_mask;
-
-    if (redirect_nested_fault( context, info, teb )) return 1;
-    if (!is_fetch && (!page || ip - page >= PAGE)) return 0;
-
-    if (!page || addr - page >= PAGE)
-    {
-        /* The page may have been given back after this thread faulted on it. */
-        if (!visits || !(host.page_prot( (void *)addr ) & PROT_EXEC) || retries++ > 10000) return 0;
-        sched_yield();
-        return 1;
-    }
 
     visits++;
     if (!(t = get_thread( teb )))
     {
-        give_up( page, "too many threads", ip );
+        give_up( page, "too many threads", ip, true );
         return 1;
     }
-    retries = 0;
     load_context( &t->m, context, teb );
 
     /* the program's own faults have to get through while we are in this handler */
@@ -410,7 +424,7 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
         /* An instruction for the real processor: let the thread run it natively. */
         t->interpreting = false;
         undo_instruction( t );
-        if (t->m.ip - page < PAGE || page - t->m.ip < 15) give_up( page, "unsupported instruction", t->m.ip );
+        if (t->m.ip - page < PAGE || page - t->m.ip < 15) failure = "unsupported instruction";
     }
     else
     {
@@ -422,15 +436,83 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
     t->m.canhalt = false;
     pthread_sigmask( SIG_SETMASK, &old_mask, NULL );
     store_context( &t->m, context );
+    if (failure) give_up( page, failure, t->m.ip, true );     /* takes a lock of Wine's: signals are blocked again */
     return resume;
 }
 
-/* Wine changed the protection of a range: keep our page without execute permission. */
-static void protection_changed( void *base, size_t size, int prot )
+static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
+{
+    static _Atomic int retries;
+    const uintptr_t ip = context->uc_mcontext->__ss.__rip, addr = (uintptr_t)info->si_addr;
+    /* The jump to an instruction failed, or an instruction reaches into the next page.
+     * A write to the running instruction has the same address; the processor tells them apart. */
+    const bool is_fetch = !(context->uc_mcontext->__es.__err & 2) &&
+                          (ip == addr || (addr % PAGE == 0 && addr - ip < 15));
+    uintptr_t page;
+    int ret = 0;
+
+    if (redirect_nested_fault( context, info, teb )) return 1;
+
+    inside++;   /* before reading taken_page: see free_threads() */
+    page = taken_page;
+    if (page && addr - page < PAGE && (is_fetch || ip - page < PAGE))
+    {
+        /* if the program itself made the page not executable, this is its own fault */
+        if (is_fetch && !(host.page_prot( (void *)addr ) & PROT_EXEC)) ;
+        else if (context->uc_mcontext->__ss.__rflags & FLAG_TF)
+        {
+            give_up( page, "single step", ip, false );     /* only the processor can raise that exception */
+            ret = 1;
+        }
+        else
+        {
+            retries = 0;
+            ret = interpret( context, info, teb, page );
+        }
+    }
+    else if (is_fetch && addr - released_page < PAGE && (host.page_prot( (void *)addr ) & PROT_EXEC) &&
+             retries++ < 10000)
+    {
+        sched_yield();  /* the page was given back after this thread faulted on it */
+        ret = 1;
+    }
+    inside--;
+    return ret;
+}
+
+/* Does what mprotect() does, but our page stays without execute permission all the time:
+ * another thread could start to run a translated block in between. */
+static int set_protection( void *base, size_t size, int prot )
+{
+    const uintptr_t start = (uintptr_t)base, page = taken_page;
+    size_t before = page - start;
+
+    if (!page || before >= size || !(prot & PROT_EXEC)) return mprotect( base, size, prot );
+    if (mprotect( (void *)page, PAGE, prot & ~PROT_EXEC )) return -1;
+    if (before && mprotect( base, before, prot )) return -1;
+    if (size - before > PAGE && mprotect( (void *)(page + PAGE), size - before - PAGE, prot )) return -1;
+    return 0;
+}
+
+static bool fixed_page;     /* set by hand: it stays ours whatever the program does with the memory */
+
+/* New memory with this protection. */
+static void memory_mapped( void *base, size_t size, int prot )
 {
     uintptr_t page = taken_page;
 
-    if (page && page - (uintptr_t)base < size) mprotect( (void *)page, PAGE, prot & ~PROT_EXEC );
+    if (!page || page - (uintptr_t)base >= size) return;
+    if (fixed_page) mprotect( (void *)page, PAGE, prot & ~PROT_EXEC );
+    else release( page );
+}
+
+/* The memory is about to go away; what comes to this address later is not our page. */
+static void memory_unmapped( void *base, size_t size )
+{
+    uintptr_t page = taken_page;
+
+    if (page && page - (uintptr_t)base < size && !fixed_page && release( page ))
+        say( "page %lx was freed by the program\n", page );
 }
 
 
@@ -511,40 +593,106 @@ static void find_image( uintptr_t page )
     image_end = page + PAGE;
 }
 
+/* pages that were tried and not kept */
+static struct { uintptr_t page; int tries; } tried[MAX_PAGES];
+static int tried_count;
+
+static bool is_refused( uintptr_t page )
+{
+    int i;
+
+    for (i = 0; i < tried_count; i++) if (tried[i].page == page) return tried[i].tries >= MAX_TRIES;
+    return false;
+}
+
+static void add_tried( uintptr_t page )
+{
+    int i;
+
+    for (i = 0; i < tried_count && tried[i].page != page; i++) ;
+    if (i == tried_count) tried[tried_count++].page = page;
+    tried[i].tries = unusable_page == page ? MAX_TRIES : tried[i].tries + 1;
+}
+
 /* Taking the permission away while another thread runs a translated block of
- * the page makes Rosetta abort, so the thread that uses the page does it. */
-static _Atomic int page_taken;
+ * the page makes Rosetta abort, so the thread that uses the page does it, in a
+ * signal handler. The signal can arrive late, because Wine blocks it during server
+ * calls. Each request therefore has a number, and only the thread it is for can take it. */
+enum { IDLE, WANTED, TAKING, TAKEN, FAILED };   /* low bits of request; the rest is the number */
+#define PHASE(r)    ((r) & 7)
+#define REQUEST(n)  ((n) & ~7u)
+
+static _Atomic unsigned int request;
+static _Atomic uintptr_t wanted_page;
+static _Atomic(pthread_t) wanted_thread;
+
+/* Wine's memory lock is held, so that it does not change the protection or free the page
+ * meanwhile. Wine blocks the signal while a thread holds the lock: we never interrupt the owner. */
+static bool take_page( uintptr_t page )
+{
+    bool taken = false;
+    int prot, i;
+
+    for (i = 0; !host.try_lock(); i++)
+    {
+        if (i == 100) return false;
+        sched_yield();
+    }
+    prot = host.page_prot( (void *)page );
+    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+    {
+        taken_page = page;
+        taken = !mprotect( (void *)page, PAGE, prot & ~PROT_EXEC );
+        if (!taken) release( page );
+    }
+    host.unlock();
+    return taken;
+}
 
 static void take_page_handler( int sig, siginfo_t *info, void *context )
 {
-    uintptr_t page = taken_page;
+    unsigned int current = request;     /* first: the exchange fails if the rest belongs to a later one */
+    pthread_t thread = wanted_thread;
+    uintptr_t page = wanted_page;
     int saved_errno = errno;
 
     (void)sig; (void)info; (void)context;
-    if (page && !mprotect( (void *)page, PAGE, PROT_READ | PROT_WRITE )) page_taken = 1;
+    if (PHASE( current ) == WANTED && pthread_equal( thread, pthread_self() ) &&
+        atomic_compare_exchange_strong( &request, &current, REQUEST( current ) | TAKING ))
+        request = REQUEST( current ) | (take_page( page ) ? TAKEN : FAILED);
     errno = saved_errno;
+}
+
+/* Ask a thread to take the page. */
+static bool request_page( uintptr_t page, pthread_t thread )
+{
+    unsigned int wanted = (REQUEST( request ) + 8) | WANTED, expected = wanted;
+    int i;
+
+    request = REQUEST( wanted ) | IDLE;
+    wanted_page = page;
+    wanted_thread = thread;
+    request = wanted;
+    if (!pthread_kill( thread, SIGUSR2 ))
+        for (i = 0; i < 200 && PHASE( request ) <= WANTED; i++) usleep( 1000 );
+    if (atomic_compare_exchange_strong( &request, &expected, REQUEST( wanted ) | IDLE )) return false;
+    while (PHASE( request ) == TAKING) usleep( 100 );
+    return PHASE( request ) == TAKEN;
 }
 
 static bool try_page( uintptr_t page, pthread_t thread, double share_before )
 {
     const long visits_before = visits;
     double share;
-    int i;
 
     find_image( page );
-    page_taken = 0;
-    taken_page = page;
-    if (!pthread_kill( thread, SIGUSR2 ))
-        for (i = 0; i < 200 && !page_taken; i++) usleep( 1000 );
-    if (page_taken && taken_page == page)
-    {
-        usleep( 20000 );
-        share = server_share( 80 );
-        say( "server %.0f%%, page %lx -> server %.0f%%, %ld visits\n", share_before * 100, page, share * 100, visits - visits_before );
-        if (share < SERVER_QUIET && visits != visits_before && taken_page == page) return true;
-    }
-    taken_page = 0;
-    host.restore( (void *)page );
+    if (!request_page( page, thread )) return false;    /* not counted as a try */
+    usleep( 20000 );
+    share = server_share( 80 );
+    say( "server %.0f%%, page %lx -> server %.0f%%, %ld visits\n", share_before * 100, page, share * 100, visits - visits_before );
+    if (share < SERVER_QUIET && visits != visits_before && taken_page == page) return true;
+    if (release( page )) host.restore( (void *)page );
+    add_tried( page );
     return false;
 }
 
@@ -584,27 +732,6 @@ static int find_candidates( struct candidate *list )
     return count;
 }
 
-/* pages that were tried and not kept */
-static struct { uintptr_t page; int tries; } tried[MAX_PAGES];
-static int tried_count;
-
-static bool is_refused( uintptr_t page )
-{
-    int i;
-
-    for (i = 0; i < tried_count; i++) if (tried[i].page == page) return tried[i].tries >= MAX_TRIES;
-    return false;
-}
-
-static void add_tried( uintptr_t page )
-{
-    int i;
-
-    for (i = 0; i < tried_count && tried[i].page != page; i++) ;
-    if (i == tried_count) tried[tried_count++].page = page;
-    tried[i].tries = unusable_page == page ? MAX_TRIES : tried[i].tries + 1;
-}
-
 /* Try the pages where most samples were first. Returns the page that was kept, or 0. */
 static uintptr_t choose_page( double share )
 {
@@ -620,7 +747,6 @@ static uintptr_t choose_page( double share )
         /* two threads on the page: one could be inside a translated block while the other takes it */
         if (list[best].shared || is_refused( list[best].page )) continue;
         if (try_page( list[best].page, list[best].thread, share )) return list[best].page;
-        add_tried( list[best].page );
     }
     return 0;
 }
@@ -631,6 +757,7 @@ static void *watch( void *arg )
     uintptr_t page = 0;     /* the page we took */
     long last_visits = 0;
     int calm = 0;
+    bool clean = true;      /* no memory of threads to free */
 
     (void)arg;
     pthread_setname_np( "cyder page watcher" );
@@ -638,14 +765,21 @@ static void *watch( void *arg )
     {
         double share = server_share( 100 );
 
+        if (!page && !clean) clean = free_threads();
         if (!page)
         {
-            if (share < SERVER_BUSY || !(page = choose_page( share ))) continue;
+            if (share < SERVER_BUSY) continue;
+            if (!(page = choose_page( share )))
+            {
+                clean = false;
+                continue;
+            }
             calm = 0;
+            clean = false;
             last_visits = visits;
             end = now() + WATCH_SECONDS;
         }
-        else if (taken_page != page)    /* give_up() was called */
+        else if (taken_page != page)    /* given up, or freed by the program */
         {
             add_tried( page );
             page = 0;
@@ -656,12 +790,12 @@ static void *watch( void *arg )
             calm = visits == last_visits ? calm + 1 : 0;
             last_visits = visits;
             if (calm <= GIVE_BACK_TICKS) continue;
-            taken_page = 0;
-            host.restore( (void *)page );
+            if (release( page )) host.restore( (void *)page );
             say( "page %lx not used any more, given back after %ld visits\n", page, last_visits );
             page = 0;
         }
     }
+    while (!clean && !(clean = free_threads())) usleep( 100000 );
     say( "detector ended\n" );
     return NULL;
 }
@@ -670,7 +804,7 @@ static void *watch( void *arg )
 /***********************************************************************
  *           cyder_page_interp_start
  */
-static const struct cyder_page_interp_ops ops = { handle_fault, protection_changed };
+static const struct cyder_page_interp_ops ops = { handle_fault, set_protection, memory_mapped, memory_unmapped };
 
 __attribute__((visibility("default")))
 const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_page_interp_host *from_wine )
@@ -694,6 +828,7 @@ const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_
         uintptr_t page = strtoull( fixed, NULL, 16 ) & ~(PAGE - 1);
 
         find_image( page );
+        fixed_page = true;
         taken_page = page;
         mprotect( (void *)page, PAGE, PROT_READ | PROT_WRITE );
     }
