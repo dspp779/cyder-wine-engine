@@ -79,19 +79,21 @@ The packed engine: 32 s with the interpreter, 228 s without, and all four areas 
 very first start in a bottle took 57 s and had DLLs loaded at other addresses, so that run's tables differ by
 whole 64 KB steps.
 
-The bytes that differ belong to one working number at `0x146A135E6`. The client changes it hundreds
-of times, with or without the interpreter, and shifts a single bit through its positions. The
-original left it at 2 in four of four runs; with the interpreter it was left at 0x10000 twice
-and at 0x80 once. The original passes through the same kind of values, and another
-workaround without the interpreter also left a different one (4) in one of five runs. Why it is sometimes
-left at another bit is not known. The client behaved the same in all runs.
+The bytes that differ belong to one working number at `0x146A135E6`, which the client changes over a
+thousand times. Every run without the interpreter left it at 2. With the interpreter it is sometimes 2 and sometimes another single
+bit (0x40, 0x80, 0x10000), in streaks, also with the same library file. It is not a mistake of the interpreter: in
+recordings of runs that ended at 0x40 and at 0x10000, the last 60,000 interpreted instructions were the same ones, and the
+value was already on the stack when the interpreter took over from native code. Why the native code leaves another
+value there is not known. The client behaved the same in all runs.
 
 After the review fixes (the rules on signals, permissions and freed memory below) the client without an account ran
 36, 31 and 31 s from the build folder, and 57, 34 and 32 s from the packed engine, without a crash or a give-up.
 The first run of each was the first start with a new engine in that bottle. The import table, work page and sort
 buffer were identical in the four later runs that were compared; in the first one DLLs were at other addresses. The working
 number above was left at 0x40 in all five runs that were compared, more often than before the fixes (3 of 9).
-The reason is not known. No login was made with this version.
+No login was made with this version.
+
+With the pause described below added: 32, 33 and 32 s, same memory except for that number. No login either.
 
 ## Rules worth keeping
 
@@ -99,7 +101,8 @@ The reason is not known. No login was made with this version.
 |---|---|
 | Stay until 1,500 instructions passed off the page | Leaving as soon as the function returns gains almost nothing when the caller is on another page: 421 ms to 370 ms, against 1.9 ms |
 | The thread that uses the page takes it | Done from another thread, Rosetta aborts with `unexpectedly need to EmulateForward` (4 of 4 runs) |
-| Do not take a page that two threads were seen on | Same abort |
+| Pause all other threads while the page is taken, and only take it if none of them is on it | Same abort: `takeover.c shared` ended in it in 3 of 3 runs without the pause and in 0 of 14 with it |
+| The thread that pauses them takes no lock, and ends the pause after 5 ms at most | A paused thread may hold a lock of Wine or Rosetta |
 | Number each request to take a page, and let only the thread it names answer | Wine blocks the signal during server calls, so it can arrive when another page is being tried. Without the check, `takeover.c late` ended in the same abort in one of two runs |
 | Take the page while holding Wine's memory lock | Otherwise Wine can change its protection at the same moment and undo it |
 | Change protections around the page, never with execute permission on it first | Another thread could start to run on it in between |
@@ -116,7 +119,7 @@ The reason is not known. No login was made with this version.
 - Not tested: playing, a long session, other games, 32-bit programs (never enabled).
 - BlackCipher started after the page was given back, so whether it accepts a page
   without execute permission is unknown.
-- Two threads on the page that the samples missed can still make Rosetta abort.
+- If taking the page needs a lock that a paused thread holds, the pause ends after 5 ms and the page is taken without it. Another thread on the page at that moment would still make Rosetta abort. Not seen in the tests.
 - `GetThreadContext` and `SuspendThread` on an interpreted thread wait up to about 40 ms. Not tested.
 - A page whose thread never answers the signal is asked for again until the detector ends (10 minutes).
 - Most SSE instructions were not compared with Rosetta.

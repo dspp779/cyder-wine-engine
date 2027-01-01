@@ -247,7 +247,8 @@ static bool is_unsupported( u64 rde )
         return (op >= 0xd8 && op <= 0xdf) || op == 0x9b ||      /* x87 */
                (op >= 0xcc && op <= 0xcf) || op == 0xf1 ||      /* interrupts, iret */
                op == 0xf4 || op == 0x8e || op == 0x8c;          /* hlt, segment registers */
-    if (op == 0x101 || op == 0x105 || op == 0x177 || op == 0x1ae || op == 0x1c7) return true;
+    if (op == 0x1ae) return !(IsModrmRegister( rde ) && ModrmReg( rde ) >= 5 && !Rep( rde ) && !Osz( rde ));    /* fences are fine */
+    if (op == 0x101 || op == 0x105 || op == 0x177 || op == 0x1c7) return true;
     /* MMX: these without a 66, F2 or F3 prefix */
     return ((op >= 0x160 && op <= 0x17f) || (op >= 0x1d0 && op <= 0x1ff) ||
             op == 0x12a || op == 0x12c || op == 0x12d) && !Osz( rde ) && !Rep( rde );
@@ -255,8 +256,9 @@ static bool is_unsupported( u64 rde )
 
 static bool is_general( unsigned int op )
 {
-    return op < 0x100 || (op >= 0x140 && op <= 0x14f) || (op >= 0x180 && op <= 0x19f) ||
-           op == 0x1b6 || op == 0x1b7 || op == 0x1be || op == 0x1bf;
+    return op < 0x100 || op == 0x11f || (op >= 0x140 && op <= 0x14f) || (op >= 0x180 && op <= 0x19f) ||
+           (op >= 0x1a2 && op <= 0x1a5) || (op >= 0x1ab && op <= 0x1ad) || (op >= 0x1af && op <= 0x1b1) ||
+           op == 0x1b3 || (op >= 0x1b6 && op <= 0x1c1) || (op >= 0x1c8 && op <= 0x1cf);
 }
 
 static inline u64 read_code( u64 addr )
@@ -617,8 +619,9 @@ static void add_tried( uintptr_t page )
 /* Taking the permission away while another thread runs a translated block of
  * the page makes Rosetta abort, so the thread that uses the page does it, in a
  * signal handler. The signal can arrive late, because Wine blocks it during server
- * calls. Each request therefore has a number, and only the thread it is for can take it. */
-enum { IDLE, WANTED, TAKING, TAKEN, FAILED };   /* low bits of request; the rest is the number */
+ * calls. Each request therefore has a number, and only the thread it is for can take it.
+ * While it does, all others are paused, and none of them may be on the page. */
+enum { IDLE, WANTED, READY, TAKING, TAKEN, FAILED };   /* low bits of request; the rest is the number */
 #define PHASE(r)    ((r) & 7)
 #define REQUEST(n)  ((n) & ~7u)
 
@@ -658,9 +661,65 @@ static void take_page_handler( int sig, siginfo_t *info, void *context )
 
     (void)sig; (void)info; (void)context;
     if (PHASE( current ) == WANTED && pthread_equal( thread, pthread_self() ) &&
-        atomic_compare_exchange_strong( &request, &current, REQUEST( current ) | TAKING ))
-        request = REQUEST( current ) | (take_page( page ) ? TAKEN : FAILED);
+        atomic_compare_exchange_strong( &request, &current, REQUEST( current ) | READY ))
+    {
+        /* wait here, off the page, until the watcher has paused the others or gives up */
+        while (PHASE( request ) == READY) ;
+        if (PHASE( request ) == TAKING) request = REQUEST( current ) | (take_page( page ) ? TAKEN : FAILED);
+    }
     errno = saved_errno;
+}
+
+/* Pause all other threads, and let the waiting one take the page if none of them is on it.
+ * A paused thread may hold a lock that the taking one needs, in Rosetta or in Wine. We are
+ * never paused and take no lock meanwhile, so the pause always ends after PAUSE_MS.
+ * Rosetta translates code with a lock of its own, so all of this has to be translated before
+ * the first pause: with page 0 every line runs once without effect. */
+#define PAUSE_MS 5.0
+
+static bool take_while_paused( uintptr_t page, pthread_t thread )
+{
+    const mach_port_t self = pthread_mach_thread_np( pthread_self() ), taker = pthread_mach_thread_np( thread );
+    static bool paused[256];
+    static _Atomic unsigned int practice_request;
+    _Atomic unsigned int *const state = page ? &request : &practice_request;
+    thread_act_array_t list;
+    mach_msg_type_number_t count, i;
+    bool is_free = true;
+    double end;
+
+    if (task_threads( mach_task_self(), &list, &count )) return false;
+    for (i = 0; i < count && i < 256; i++)
+    {
+        thread_extended_info_data_t info;
+        mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
+
+        paused[i] = list[i] != self && list[i] != taker &&
+                    !thread_info( list[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &size ) &&
+                    !strstr( info.pth_name, "rosetta" );    /* Rosetta's own has to answer faults */
+    }
+    if (count > 256) is_free = false;
+    for (i = 0; i < count && i < 256; i++)
+        if (paused[i]) paused[i] = is_free && (!thread_suspend( page ? list[i] : MACH_PORT_NULL ) || !page);
+    for (i = 0; is_free && i < count; i++)
+    {
+        x86_thread_state64_t regs;
+        mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
+
+        if (!paused[i]) continue;
+        if (thread_get_state( list[i], x86_THREAD_STATE64, (thread_state_t)&regs, &size ) ||
+            regs.__rip - page < PAGE) is_free = !page;
+    }
+    end = now() + PAUSE_MS / 1e3;
+    if (is_free)
+    {
+        *state = REQUEST( *state ) | TAKING;
+        while (PHASE( *state ) == TAKING && now() < end) ;
+    }
+    for (i = 0; i < count && i < 256; i++) if (paused[i]) thread_resume( page ? list[i] : MACH_PORT_NULL );
+    for (i = 0; i < count; i++) mach_port_deallocate( mach_task_self(), list[i] );
+    vm_deallocate( mach_task_self(), (vm_address_t)list, count * sizeof(*list) );
+    return page && is_free;
 }
 
 /* Ask a thread to take the page. */
@@ -673,9 +732,12 @@ static bool request_page( uintptr_t page, pthread_t thread )
     wanted_page = page;
     wanted_thread = thread;
     request = wanted;
+    take_while_paused( 0, thread );     /* see there */
     if (!pthread_kill( thread, SIGUSR2 ))
         for (i = 0; i < 200 && PHASE( request ) <= WANTED; i++) usleep( 1000 );
     if (atomic_compare_exchange_strong( &request, &expected, REQUEST( wanted ) | IDLE )) return false;
+    for (i = 0; i < 40 && PHASE( request ) == READY; i++) if (!take_while_paused( page, thread )) usleep( 250 );
+    if (PHASE( request ) == READY) request = REQUEST( wanted ) | FAILED;
     while (PHASE( request ) == TAKING) usleep( 100 );
     return PHASE( request ) == TAKEN;
 }
@@ -696,7 +758,7 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
     return false;
 }
 
-struct candidate { uintptr_t page; pthread_t thread; int hits; bool shared; };
+struct candidate { uintptr_t page; pthread_t thread; int hits; };
 
 /* Where do the threads run?  Only pages the program may both write and run. */
 static int find_candidates( struct candidate *list )
@@ -722,8 +784,7 @@ static int find_candidates( struct candidate *list )
             if (!(thread = pthread_from_mach_thread_np( s.ports[i] ))) continue;
             for (j = 0; j < count && list[j].page != page; j++) ;
             if (j == MAX_PAGES) continue;
-            if (j == count) list[count++] = (struct candidate){ page, thread, 0, false };
-            if (list[j].thread != thread) list[j].shared = true;
+            if (j == count) list[count++] = (struct candidate){ page, thread, 0 };
             list[j].hits++;
         }
         free_sample( &s );
@@ -744,8 +805,7 @@ static uintptr_t choose_page( double share )
             if (list[i].hits && (best < 0 || list[i].hits > list[best].hits)) best = i;
         if (best < 0) break;
         list[best].hits = 0;
-        /* two threads on the page: one could be inside a translated block while the other takes it */
-        if (list[best].shared || is_refused( list[best].page )) continue;
+        if (is_refused( list[best].page )) continue;
         if (try_page( list[best].page, list[best].thread, share )) return list[best].page;
     }
     return 0;

@@ -1,8 +1,10 @@
 /* How the library takes a page and lets go of it, without Wine.
- * Usage: takeover LIBRARY fixed|late|freed
+ * Usage: takeover LIBRARY fixed|late|freed|shared|locked
  *   fixed: single steps, a write to the running instruction, and protection changes
  *   late:  the signal that asks a thread to take its page arrives late
- *   freed: the program frees the page while it is taken */
+ *   freed: the program frees the page while it is taken
+ *   shared: two threads run on the page; Rosetta aborts if one is on it when the other takes it
+ *   locked: the same, and the other thread often holds the memory lock when it is paused */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -187,6 +189,42 @@ static int test_late( void )
     return bad;
 }
 
+static bool use_lock;
+
+/* A second thread that is on page A about half of the time. */
+static void *run_sometimes( void *arg )
+{
+    use_signal_stack();
+    while (!stop)
+    {
+        double end = now() + 0.0005;
+        ((void (*)(void))(PAGE_A + 0x400))();
+        if (use_lock) pthread_mutex_lock( &lock );
+        while (now() < end) ;
+        if (use_lock) pthread_mutex_unlock( &lock );
+    }
+    return NULL;
+}
+
+static int test_shared( void )
+{
+    pthread_t a, b;
+    int i, bad = 0;
+
+    memcpy( PAGE_A + 0x400, slow_code, sizeof(slow_code) );
+    *(int *)(PAGE_A + 0x401) = 50;
+    pthread_create( &a, NULL, run, PAGE_A );
+    pthread_create( &b, NULL, run_sometimes, NULL );
+    for (i = 0; i < 80 && !taken_a; i++) usleep( 100000 );
+    sleep( 1 );
+    stop = 1;
+    pthread_join( a, NULL );
+    pthread_join( b, NULL );
+    bad |= check( "times the page was taken", taken_a, taken_a > 0 );
+    bad |= check( "pages taken by a thread they were not meant for", wrong_thread, !wrong_thread );
+    return bad;
+}
+
 static int test_freed( void )
 {
     pthread_t a;
@@ -237,5 +275,7 @@ int main( int argc, char **argv )
     if (!start || !(ops = start( &host ))) return 2;
     if (!strcmp( argv[2], "fixed" )) return test_fixed();
     if (!strcmp( argv[2], "late" )) return test_late();
+    use_lock = !strcmp( argv[2], "locked" );
+    if (use_lock || !strcmp( argv[2], "shared" )) return test_shared();
     return test_freed();
 }

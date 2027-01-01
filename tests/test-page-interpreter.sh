@@ -83,7 +83,7 @@ pids=()
 for seed in 1 2 3; do
   "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$seed.log" & pids+=("$!")
 done
-for mode in fixed freed late; do
+for mode in fixed freed late shared locked; do
   "$TMP_DIR/takeover" "$LIBRARY" "$mode" >"$TMP_DIR/takeover-$mode.log" 2>&1 & pids+=("$!")
 done
 status=0

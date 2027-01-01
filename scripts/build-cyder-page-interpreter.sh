@@ -9,7 +9,15 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/env-x86_64.sh"
 
 BLINK_COMMIT=5d4016be77e8b9284dbf0e73e46b07d3a0484624
-BLINK_URL="${CYDER_BLINK_URL:-https://github.com/jart/blink.git}"
+# To build without a network, keep a copy once:
+#   git init -q --bare tools/archives/blink.git
+#   git -C tools/archives/blink.git fetch --depth 1 https://github.com/jart/blink.git <BLINK_COMMIT>:refs/heads/cyder
+BLINK_COPY="${OGOM_ARCHIVES_DIR:-$ROOT/tools/archives}/blink.git"
+BLINK_URL="${CYDER_BLINK_URL:-}"
+if [[ -z "$BLINK_URL" ]]; then
+  BLINK_URL=https://github.com/jart/blink.git
+  if git -C "$BLINK_COPY" cat-file -e "$BLINK_COMMIT^{commit}" 2>/dev/null; then BLINK_URL="$BLINK_COPY"; fi
+fi
 SOURCE="$ROOT/runtime/page-interpreter"
 WORK="${CYDER_PAGE_INTERP_BUILD_DIR:-$ROOT/build/page-interpreter}"
 WINE_INSTALL="${WINE_INSTALL:-$ROOT/install/wine-cx26-x86_64}"
