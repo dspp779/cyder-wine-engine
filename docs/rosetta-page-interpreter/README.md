@@ -87,9 +87,11 @@ workaround without the interpreter also left a different one (4) in one of five 
 left at another bit is not known. The client behaved the same in all runs.
 
 After the review fixes (the rules on signals, permissions and freed memory below) the client without an account ran
-36, 31 and 31 s, without a crash or a give-up. The import table, work page and sort buffer were identical in two
-runs; the first was the first start of the bottle, with DLLs at other addresses. The working number
-above was left at another value in all three. No login was made with this version.
+36, 31 and 31 s from the build folder, and 57, 34 and 32 s from the packed engine, without a crash or a give-up.
+The first run of each was the first start with a new engine in that bottle. The import table, work page and sort
+buffer were identical in the four later runs that were compared; in the first one DLLs were at other addresses. The working
+number above was left at 0x40 in all five runs that were compared, more often than before the fixes (3 of 9).
+The reason is not known. No login was made with this version.
 
 ## Rules worth keeping
 
@@ -116,6 +118,7 @@ above was left at another value in all three. No login was made with this versio
   without execute permission is unknown.
 - Two threads on the page that the samples missed can still make Rosetta abort.
 - `GetThreadContext` and `SuspendThread` on an interpreted thread wait up to about 40 ms. Not tested.
+- A page whose thread never answers the signal is asked for again until the detector ends (10 minutes).
 - Most SSE instructions were not compared with Rosetta.
 - `movsxd r32` without REX.W and the flags of a failed `cmpxchg` differ between Rosetta and Blink.
   Blink follows Intel's manual as I read it; not checked on an Intel machine.

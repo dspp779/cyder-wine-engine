@@ -214,7 +214,7 @@
      anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
      return STATUS_SUCCESS;
  }
-@@ -7316,3 +7330,47 @@
+@@ -7316,3 +7330,48 @@
  }
  
  #endif  /* _WIN64 */
@@ -238,6 +238,7 @@
 + *           cyder_page_restore
 + *
 + * Give a page that cyder-pageinterp.so had taken its recorded protection back.
++ * Called with signals blocked, or by the library's own thread, which gets none.
 + */
 +void cyder_page_restore( void *addr )
 +{
