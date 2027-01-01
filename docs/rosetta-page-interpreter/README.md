@@ -1,7 +1,8 @@
 # The page interpreter: Mabinogi's slow start under Rosetta
 
 `cyder-pageinterp.so` shortens the start of Mabinogi's client (CyderBits#73) from about
-230 s to 40 s. It is loaded only in that client. No long play session has been tested.
+230 s to 40 s (69 s in the slowest run). It is loaded only in that client. An automated play test was cut off by the
+anti-cheat after 10 minutes, cause unknown: see "Anti-cheat sessions".
 
 ## The problem
 
@@ -98,6 +99,25 @@ The packed engine with the pause (commit `4c31f72`) logged in with an account on
 33 s, window 40 s and login server 72 s after the client started. The right page was the first one tried. It stayed
 connected at character creation for 5 minutes, with BlackCipher running, and was closed normally.
 
+### Anti-cheat sessions
+
+2027-01-01, one run each. Times count from the start of BlackCipher64, part of the game's anti-cheat (NGS).
+
+| | Play test | Idle, without this change | Idle, with this change |
+|---|---|---|---|
+| Engine | `4c31f72` | the normal engine, without the interpreter | `4c31f72` |
+| Small `api-ms-win-crt-*` DLLs | no | yes | no |
+| Automated input and screen capture | yes | no | no |
+| Where | in the village | character selection | character selection |
+| Result | cut off at 10 min 1 s, security message | still connected at 15 min 30 s | still connected at 15 min 31 s |
+| Window after the client started | about 40 s | 72 s | 69 s |
+
+The interpreter alone did not cause a disconnect at character selection. Automated input or screen capture is more
+likely, but not proven; something that only happens in the game world is also possible. A play test by hand, longer
+than 10 minutes, is still needed.
+
+In the 69 s start the detector tried seven wrong pages before the right one.
+
 ## Rules worth keeping
 
 | Rule | Why |
@@ -119,7 +139,7 @@ connected at character creation for 5 minutes, with BlackCipher running, and was
 
 ## Limits
 
-- Not tested: playing, a long session, other games, 32-bit programs (never enabled).
+- Not tested: playing by hand, playing for longer than 10 minutes, fighting, other games, 32-bit programs (never enabled).
 - BlackCipher started after the page was given back, so whether it accepts a page
   without execute permission is unknown.
 - If taking the page needs a lock that a paused thread holds, the pause ends after 5 ms and the page is taken without it. Another thread on the page at that moment would still make Rosetta abort. Not seen in the tests.
