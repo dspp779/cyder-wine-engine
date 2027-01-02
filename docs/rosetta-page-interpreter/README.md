@@ -115,10 +115,19 @@ connected at character creation for 5 minutes, with BlackCipher running, and was
 
 The interpreter alone did not cause a disconnect at character selection.
 
-2027-01-02: the normal engine without the interpreter, with the small DLLs, entered the game world with one automated click and no screen
-capture. It was cut off with the same message **6 min 47 s after it connected to the world's server**. In the play test above that
-time was 6 min 48 s. So the interpreter is not needed for the disconnect, and no change to the start can be expected to
-cure it. Each was one run. Not separated: the small DLLs and automated input. Playing by hand was not tested.
+2027-01-02: two more sessions in the game world ended with the same message. In both, one automated click entered the
+world, and there was no input or screen capture after that. Times count from the connection to the world's server.
+
+| | Play test above | Without this change | With this change |
+|---|---|---|---|
+| Engine | `4c31f72` | the normal engine | `b0a0ea9` |
+| Small `api-ms-win-crt-*` DLLs | no | yes | no |
+| Input and screen capture in the world | yes | no | no |
+| Cut off after | 6 min 48 s | 6 min 47 s | 7 min 5 s |
+
+So neither this change, nor the small DLLs, nor input or capture in the world is needed for the disconnect. All three ran under
+Cyder on the same Mac with the same account, and were started with automated clicks. The cause is not known.
+This change makes the start faster; it does not cure the disconnect. Playing by hand was not tested.
 
 In the 69 s start the detector tried seven wrong pages before the right one.
 
@@ -132,8 +141,8 @@ In one start, 22 pages had samples. Only the right one changed, in 10 of 10 look
 
 The experimental build with both changes started with an account once: right page first, window 37 s after the client
 started, still connected at character selection after 15 min 33 s, closed normally. One of those threads was there.
-The version here differs slightly and was not tested with an account: it goes by samples when no page changes, and skips a
-thread without processor time for any error.
+The version here differs slightly: it goes by samples when no page changes, and skips a thread without processor time for any
+error. It also logged in once (`b0a0ea9`): right page first, window after 38 s.
 Without an account it took the right page at the first try in 19 of 19 starts. Three full runs took 37, 37 and 38 s, and all four areas
 of memory were the same at the end as in a run without the interpreter.
 
