@@ -21,13 +21,33 @@ protection sorts name lists with its working variables next to its code, on page
 2. The thread that uses the page takes away its execute permission, on the Mac side
    only. Rosetta has nothing to translate there, so writes run at full speed. Windows
    still reports the page as executable and no byte of the program changes.
-3. The next jump into the page raises a fault. The fault handler runs the program in
+3. The next jump into the page raises a fault. The fault handler copies the code that is about to run to an area of our
+   own, and Rosetta runs the copy: see "Copies". What cannot be copied is interpreted instead: the handler runs the program in
    the x86-64 core of [Blink](https://github.com/jart/blink), on the live memory, until 1,500
    instructions in a row were off the page or 4 million have run in all. It never follows calls into Wine's
    Mac-side code.
 4. The page is kept only if Rosetta's thread goes quiet. Otherwise it is given back.
 5. A page unused for two seconds gets the protection Wine has on record. The detector ends 60 s later,
    or after ten minutes if it never took a page.
+
+### Copies
+
+Rosetta is slow because code runs on a page that is written to. A copy on another page has the same effect at full speed, as
+long as it is never out of date.
+
+- Code is copied in blocks of up to 48 instructions, from the page and from the module around it. Blocks are joined as they are found.
+- Each block first compares the program's bytes in memory with what was copied, and again after an instruction that may have
+  written to the rest of the block. When they differ, it is copied again.
+- Only jumps, calls and returns are rewritten. Registers and the return addresses on the stack are the real ones.
+- A fault or signal inside a copy is shown to Wine and the program with the real address and registers.
+- The memory is writable or executable, never both. 36 MB of address space are reserved near the program through Wine, so
+  that Windows functions see them too. Mabinogi uses about 4.5 MB of it. It is given back once the page has been unused for about 3 s.
+  Pages found after that are interpreted.
+- A copy reaches 2 GB at most. Programs further away than that, and instructions that point further, are interpreted.
+- To see whether a thread is still in a copy, the copies are made not executable for a moment; a thread in one goes back to the
+  real address.
+
+Transmeta's processors ("self-checking translations") and box64 treat such pages in a similar way.
 
 ## When it is on
 
@@ -38,6 +58,7 @@ Other programs do not load the library, and Intel Macs never do.
 |---|---|
 | `CYDER_PAGE_INTERP=0` | Off |
 | `CYDER_PAGE_INTERP=<program>.exe` | On for that program instead of Mabinogi |
+| `CYDER_PAGE_INTERP_MODE=interpret` | No copies, only the interpreter |
 | `CYDER_PAGE_INTERP_LOG=<file>` | Append what the detector does to this file |
 | `CYDER_PAGE_INTERP_PAGE=<hex>` | For tests: this page from the start, no detector |
 
@@ -46,7 +67,8 @@ Other programs do not load the library, and Intel Macs never do.
 | Where | What |
 |---|---|
 | `patches/cyder-ntdll-page-interpreter.patch` | Hooks in ntdll's Mac side; no Windows DLL changes |
-| `runtime/page-interpreter/page_interp.c` | Fault handler and detector |
+| `runtime/page-interpreter/page_interp.c` | Fault handler, interpreter and detector |
+| `runtime/page-interpreter/page_copies.h` | Copies |
 | `runtime/page-interpreter/blink_host.c` | What Blink's core needs from its surroundings: direct memory access |
 | `runtime/page-interpreter/blink-fixes.patch` | Fixes to Blink's instructions |
 | `scripts/build-cyder-page-interpreter.sh` | Fetches Blink at a pinned commit and builds the library |
@@ -56,6 +78,24 @@ The library contains Blink (ISC) and its decoder (Apache 2.0). Their licenses go
 `share/licenses/blink/` of the engine.
 
 ## Results
+
+### With copies
+
+Apple M4, macOS 27.2.1, 2027-01-02.
+
+| | No fix | Interpreter | Copies |
+|---|---|---|---|
+| Client without an account, until it ends by itself | 228 s | 37 s | 8, 9 and 10 s |
+| With an account, client started to window | about 230 s | 38 to 40 s | 12 s (one login, with the prototype) |
+
+- The import table, work page and sort buffer at the end were identical to a run without the library in all three runs. Of the
+  variables only the working number described below differed.
+- In the login the page was given back after 5 s and the memory after 6 s, before BlackCipher started (9 s). The game stayed
+  connected at character selection for 16 min 16 s and was closed normally. The game world was not entered.
+- The code was cleaned up after that login, and the distance check in "Copies" was added. This version has not been used with an account.
+
+### Interpreter only
+
 
 Apple M4, macOS 27.2.1, 2027-01-01.
 
@@ -75,14 +115,14 @@ That version, without an account (the client then ends by itself):
 | Import table, work page and sort buffer in the game's memory at the end | Identical to a run without the interpreter in 9 of 9 runs |
 | 369 bytes of variables on the page at the end | Identical in 6 of 9 runs; one or two bytes differed in the others |
 | 120,000 random instructions, against Rosetta | 0 differences |
-| The four Windows programs below | As expected |
+| Four of the Windows programs below | As expected |
 
 The packed engine: 32 s with the interpreter, 228 s without, and all four areas identical. Its
 very first start in a bottle took 57 s and had DLLs loaded at other addresses, so that run's tables differ by
 whole 64 KB steps.
 
 The bytes that differ belong to one working number at `0x146A135E6`, which the client changes over a
-thousand times. Every run without the interpreter left it at 2. With the interpreter it is sometimes 2 and sometimes another single
+thousand times. Runs without the interpreter left it at 2, except a later one at 0x40. With the interpreter it is sometimes 2 and sometimes another single
 bit (0x40, 0x80, 0x10000), in streaks, also with the same library file. It is not a mistake of the interpreter: in
 recordings of runs that ended at 0x40 and at 0x10000, the last 60,000 interpreted instructions were the same ones, and the
 value was already on the stack when the interpreter took over from native code. Why the native code leaves another
@@ -186,11 +226,12 @@ of memory were the same at the end as in a run without the interpreter.
 
 ## Programs that need Wine
 
-`tests/fixtures/page-interpreter/` also has four Windows programs. Build them with llvm-mingw, run them with
+`tests/fixtures/page-interpreter/` also has five Windows programs. Build them with llvm-mingw, run them with
 `CYDER_PAGE_INTERP=<name>.exe` and compare with `CYDER_PAGE_INTERP=0`.
 
 | Program | Expected |
 |---|---|
+| `context.c` | All lines `OK`; nothing of ours near the program at the end |
 | `safeguards.c`, with `CYDER_PAGE_INTERP_PAGE=146A13000` | Same output on and off, except the time |
 | `detector-test.c` | Page found, used, given back; one write fault |
 | `false-alarm-test.c` | Breakpoints only: the page is refused |

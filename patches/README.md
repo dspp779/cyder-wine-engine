@@ -228,7 +228,7 @@ number of rewritten sites.
 `cyder-ntdll-page-interpreter.patch` shortens the start of Mabinogi's client from about 230 s to
 40 s (CyderBits #73). Its protection sorts a list with code and variables on the same 4 KB
 page, which Rosetta translates again after every write. The patch adds the hooks to
-ntdll's Mac side; the interpreter is the separate `cyder-pageinterp.so`, built from
+ntdll's Mac side; the code that runs the page, from copies or interpreted, is the separate `cyder-pageinterp.so`, built from
 `runtime/page-interpreter/` and Blink by `scripts/build-cyder-page-interpreter.sh`.
 It is loaded only under Rosetta, in a 64-bit `client.exe` that has `Mabinogi.exe` next to
 it. `CYDER_PAGE_INTERP=0` disables it and `CYDER_PAGE_INTERP=<program>.exe` uses it for

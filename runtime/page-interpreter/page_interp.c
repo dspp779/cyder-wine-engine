@@ -1,14 +1,14 @@
 /*
- * Runs the program in an interpreter while it is on a page that Rosetta would
- * otherwise translate again and again.
+ * Runs the program from copies of its code, or in an interpreter, while it is on
+ * a page that Rosetta would otherwise translate again and again.
  *
  * Rosetta drops the translation of a 4 KB page when the program writes to it.
  * A program that keeps variables next to running code on one page therefore
  * runs about 19,000 times slower (docs/rosetta-page-interpreter/README.md).
  * We take the execute permission away from that page on the Mac side only, so
  * Rosetta has nothing to drop.  The program's first jump into the page raises
- * a fault, and the fault handler interprets the program on the live memory
- * with Blink's x86-64 core.  Windows still reports the page as executable and
+ * a fault, and the fault handler sends it to a copy of the code (page_copies.h)
+ * or interprets it on the live memory with Blink's x86-64 core.  Windows still reports the page as executable and
  * no byte of the program changes.
  *
  * Most of this file runs inside a signal handler: no malloc, no stdio.
@@ -444,6 +444,8 @@ static int interpret( ucontext_t *context, siginfo_t *info, void *teb, uintptr_t
     return resume;
 }
 
+#include "page_copies.h"
+
 static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
 {
     static _Atomic int retries;
@@ -458,10 +460,21 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
     if (redirect_nested_fault( context, info, teb )) return 1;
     /* Another signal came at the same moment: its handler is about to start, and the fault is
      * reported there. Let it run; the thread then faults again at the right place. */
-    if (ip == signal_entry && (addr - taken_page < PAGE || addr - released_page < PAGE)) return 1;
+    if (ip == signal_entry && (addr - taken_page < PAGE || addr - released_page < PAGE || (copies_exist && addr == CP_TRAP)))
+        return 1;
 
     inside++;   /* before reading taken_page: see free_threads() */
     page = taken_page;
+    if (all_copies[0])
+    {
+        struct copies *s = find_copies( teb );
+        if (in_copies( s, ip ) && cp_is_ours( s, ip ))
+        {
+            ret = cp_fault( s, context, info, page );
+            inside--;
+            return ret;
+        }
+    }
     if (page && addr - page < PAGE && (is_fetch || ip - page < PAGE))
     {
         /* if the program itself made the page not executable, this is its own fault */
@@ -474,7 +487,7 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
         else
         {
             retries = 0;
-            ret = interpret( context, info, teb, page );
+            ret = use_copies && is_fetch && ip == addr ? cp_enter( context, info, teb, page ) : interpret( context, info, teb, page );
         }
     }
     else if (is_fetch && addr - released_page < PAGE && (host.page_prot( (void *)addr ) & PROT_EXEC) &&
@@ -794,7 +807,8 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
     usleep( 20000 );
     share = server_share( 80 );
     say( "server %.0f%%, page %lx -> server %.0f%%, %ld visits\n", share_before * 100, page, share * 100, visits - visits_before );
-    if (share < SERVER_QUIET && visits != visits_before && taken_page == page) return true;
+    /* with copies every call from outside the module still costs one fault */
+    if ((share < SERVER_QUIET || (use_copies && share < 0.7 * share_before)) && visits != visits_before && taken_page == page) return true;
     if (release( page )) host.restore( (void *)page );
     add_tried( page );
     return false;
@@ -943,11 +957,20 @@ static void *watch( void *arg )
             calm = visits == last_visits ? calm + 1 : 0;
             last_visits = visits;
             if (calm <= GIVE_BACK_TICKS) continue;
+            if (copies_exist && !cp_stop())     /* busy inside the copies */
+            {
+                cp_go_on();
+                calm = 0;
+                continue;
+            }
             if (release( page )) host.restore( (void *)page );
             say( "page %lx not used any more, given back after %ld visits\n", page, last_visits );
+            if (copies_exist) cp_free();
             page = 0;
         }
     }
+    while (copies_exist && !cp_stop()) usleep( 100000 );   /* after a give-up threads may still be in there */
+    if (copies_exist) cp_free();
     while (!clean && !(clean = free_threads())) usleep( 100000 );
     say( "detector ended\n" );
     return NULL;
@@ -962,7 +985,8 @@ static const struct cyder_page_interp_ops ops = { handle_fault, set_protection, 
 __attribute__((visibility("default")))
 const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_page_interp_host *from_wine )
 {
-    const char *log = getenv( "CYDER_PAGE_INTERP_LOG" ), *fixed = getenv( "CYDER_PAGE_INTERP_PAGE" );
+    const char *log = getenv( "CYDER_PAGE_INTERP_LOG" ), *mode = getenv( "CYDER_PAGE_INTERP_MODE" );
+    const char *fixed = getenv( "CYDER_PAGE_INTERP_PAGE" );
     pthread_t thread;
     void *ptr;
 
@@ -977,6 +1001,12 @@ const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_
     if (!signal_entry) say( "_sigtramp not found\n" );
     blink_system.mode = XED_MACHINE_MODE_LONG;
     pthread_mutex_init( &blink_system.sig_lock, NULL );
+
+    if (!mode || strcmp( mode, "interpret" ))
+    {
+        cp_reserve();
+        use_copies = true;
+    }
 
     if (fixed && *fixed)    /* for tests: one known page from the start, no detector */
     {
@@ -997,6 +1027,6 @@ const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_
         if (sigaction( SIGUSR2, &action, NULL ) || pthread_create( &thread, NULL, watch, NULL )) return NULL;
         pthread_detach( thread );
     }
-    say( "started in process %d\n", getpid() );
+    say( "started in process %d, %s\n", getpid(), use_copies ? "copies" : "interpreter" );
     return &ops;
 }

@@ -78,19 +78,24 @@ fi
 for name in fuzz flow edges takeover; do
   /usr/bin/clang -arch x86_64 -O2 -w -I"$ROOT/runtime/page-interpreter" "$FIXTURES/$name.c" -o "$TMP_DIR/$name"
 done
-"$TMP_DIR/edges" "$LIBRARY" || fail "edges of the page"
-pids=()
-for seed in 1 2 3; do
-  "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$seed.log" & pids+=("$!")
-  "$TMP_DIR/flow" "$LIBRARY" "$seed" 100 >"$TMP_DIR/flow-$seed.log" & pids+=("$!")
-  "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 60 signals >"$TMP_DIR/flow-signals-$seed.log" & pids+=("$!")
+for mode in copies interpret; do
+  CYDER_PAGE_INTERP_MODE="$mode" "$TMP_DIR/edges" "$LIBRARY" || fail "edges of the page, $mode"
 done
-for mode in fixed freed late shared locked signals; do
-  "$TMP_DIR/takeover" "$LIBRARY" "$mode" >"$TMP_DIR/takeover-$mode.log" 2>&1 & pids+=("$!")
+for mode in copies interpret; do      # one after the other: the detector goes by processor time
+  export CYDER_PAGE_INTERP_MODE="$mode"
+  pids=()
+  for seed in 1 2 3; do
+    "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$mode-$seed.log" & pids+=("$!")
+    "$TMP_DIR/flow" "$LIBRARY" "$seed" 100 >"$TMP_DIR/flow-$mode-$seed.log" & pids+=("$!")
+    "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 60 signals >"$TMP_DIR/flow-signals-$mode-$seed.log" & pids+=("$!")
+  done
+  for how in fixed freed late shared locked signals; do
+    "$TMP_DIR/takeover" "$LIBRARY" "$how" >"$TMP_DIR/takeover-$mode-$how.log" 2>&1 & pids+=("$!")
+  done
+  status=0
+  for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+  tail -n 99 "$TMP_DIR"/*-"$mode"-*.log
+  [[ "$status" == 0 ]] || fail "$mode and Rosetta disagree, or a page was not taken and given back properly"
 done
-status=0
-for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-cat "$TMP_DIR"/fuzz-*.log "$TMP_DIR"/flow-*.log "$TMP_DIR"/takeover-*.log
-[[ "$status" == 0 ]] || fail "the interpreter and Rosetta disagree, or a page was not taken and given back properly"
 
-echo "PASS page interpreter: wiring, round-trip, library, edges, taking pages, random instructions and random jumps"
+echo "PASS page interpreter: wiring, round-trip, library, edges, taking pages, random instructions and random jumps, with copies and interpreted"

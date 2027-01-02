@@ -31,7 +31,13 @@ static void rs(void *a) { mprotect((void *)((uintptr_t)a & ~4095ul), 4096, 7); }
 static int prog, phase, only = -1;
 static _Atomic int stop, signals;
 static pthread_t main_thread;
-static void count_signal(int s) { signals++; }
+static _Atomic int our_addresses;
+static void count_signal(int s, siginfo_t *i, void *c) {
+    u64 ip = ((ucontext_t *)c)->uc_mcontext->__ss.__rip;
+    signals++;
+    if (ip - 0x146A40000 < 0x60000000) /* between the module and the system: only copies are there */
+        our_addresses++;
+}
 static void *send_signals(void *a) {
     while (!stop) {
         pthread_kill(main_thread, SIGUSR1);
@@ -149,8 +155,8 @@ int main(int ac, char **v) {
     pthread_t sender;
     if (with_signals) {
         struct sigaction u = {0};
-        u.sa_handler = count_signal;
-        u.sa_flags = SA_ONSTACK | SA_RESTART;
+        u.sa_sigaction = count_signal;
+        u.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
         sigaction(SIGUSR1, &u, 0);
         main_thread = pthread_self();
         pthread_create(&sender, 0, send_signals, 0);
@@ -177,7 +183,7 @@ int main(int ac, char **v) {
             c = at[k];
             arith();
             u8 *t = at[k + 1];
-            int how = only >= 0 ? only : R() % 12;
+            int how = only >= 0 ? only : R() % 14;
             switch (how) {
             case 0:
                 b(1, 0xe9);
@@ -267,6 +273,26 @@ int main(int ac, char **v) {
                 b(1, 0xe9);
                 rel(t);
                 break;
+            case 13: // lea rax,[2 GB below]; add rdx,rax: a copy above the module cannot reach that
+                b(3, 0x48, 0x8d, 0x05);
+                d4(0x80010000);
+                b(3, 0x48, 0x01, 0xc2);
+                b(1, 0xe9);
+                rel(t);
+                break;
+            case 12: { // lea rax,[number in the add below]; mov [rax],bl; add rdx,number
+                b(3, 0x48, 0x8d, 0x05);
+                u8 *f = c;
+                c += 4;
+                b(2, 0x88, 0x18);
+                b(3, 0x48, 0x81, 0xc2);
+                i32 q = (i32)(c - (f + 4));
+                memcpy(f, &q, 4);
+                d4(0x01020304);
+                b(1, 0xe9);
+                rel(t);
+                break;
+            }
             }
             if (c - at[k] > 128) {
                 puts("piece too long");
@@ -329,8 +355,8 @@ int main(int ac, char **v) {
     stop = 1;
     if (with_signals) {
         pthread_join(sender, 0);
-        printf("%d signals, ", signals);
-        bad += !signals;
+        printf("%d signals, %d with an address in a copy, ", signals, our_addresses);
+        bad += !signals + our_addresses;
     }
     printf("seed %s: %d programs, %d wrong\n", v[2], n, bad);
     return !!bad;
