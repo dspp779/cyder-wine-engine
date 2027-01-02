@@ -183,7 +183,7 @@ int main(int ac, char **v) {
             c = at[k];
             arith();
             u8 *t = at[k + 1];
-            int how = only >= 0 ? only : R() % 14;
+            int how = only >= 0 ? only : R() % 15;
             switch (how) {
             case 0:
                 b(1, 0xe9);
@@ -285,6 +285,21 @@ int main(int ac, char **v) {
                 u8 *f = c;
                 c += 4;
                 b(2, 0x88, 0x18);
+                b(3, 0x48, 0x81, 0xc2);
+                i32 q = (i32)(c - (f + 4));
+                memcpy(f, &q, 4);
+                d4(0x01020304);
+                b(1, 0xe9);
+                rel(t);
+                break;
+            }
+            case 14: { // the same through r12, whose encoding looks like the stack's
+                b(2, 0x41, 0x54); // push r12
+                b(3, 0x4c, 0x8d, 0x25);
+                u8 *f = c;
+                c += 4;
+                b(4, 0x41, 0x88, 0x1c, 0x24);
+                b(2, 0x41, 0x5c); // pop r12
                 b(3, 0x48, 0x81, 0xc2);
                 i32 q = (i32)(c - (f + 4));
                 memcpy(f, &q, 4);

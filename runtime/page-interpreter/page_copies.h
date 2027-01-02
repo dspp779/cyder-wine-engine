@@ -378,7 +378,8 @@ static bool cp_may_write( const struct insn *in, u64 after, u64 from, u64 to )
     if (op == 0xff && reg >= 2) return false;
     if ((op >= 0x140 && op <= 0x14f) || op == 0x1af || op == 0x1b6 || op == 0x1b7 || op == 0x1be || op == 0x1bf ||
         op == 0x110 || op == 0x128 || op == 0x16f || op == 0x1ef || op == 0x157 || op == 0x11f || op == 0x1a3) return false;
-    if ((rm & 7) == 4 && (in->b[in->modrm + 1] & 0x3f) == 0x24) return false;    /* [rsp+n]: the stack */
+    if ((rm & 7) == 4 && (in->b[in->modrm + 1] & 0x3f) == 0x24 &&
+        (in->rex < 0 || !(in->b[in->rex] & 3))) return false;       /* [rsp+n]: the stack; with REX.B or X it is r12 */
     if (in->riprel)
     {
         i32 d;

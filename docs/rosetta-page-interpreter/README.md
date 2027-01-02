@@ -96,6 +96,8 @@ Apple M4, macOS 27.2.1, 2027-01-02.
   connected at character selection for 16 min 16 s and was closed normally.
 - The game world was not entered in either login.
 - Between the two logins the code was cleaned up and the distance check in "Copies" was added.
+- After both, writes through `r12` were fixed: they were taken for stack writes, so a block could go on with old code after it
+  had changed the rest of itself. That version has not been used with an account.
 
 ### Interpreter only
 
