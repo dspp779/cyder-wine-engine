@@ -14,6 +14,7 @@
  * Most of this file runs inside a signal handler: no malloc, no stdio.
  */
 #define _DARWIN_C_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -72,6 +73,7 @@ static _Atomic uintptr_t taken_page;    /* the page without execute permission, 
 static _Atomic uintptr_t released_page; /* the last page that was given back */
 static _Atomic uintptr_t unusable_page; /* the last page we could not run */
 static _Atomic long visits;
+static uintptr_t signal_entry;          /* where the system starts a signal handler */
 static _Atomic int inside;              /* threads in handle_fault() */
 static _Atomic uintptr_t image_start, image_end; /* the module around the page: known to be the program's code */
 
@@ -454,6 +456,9 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
     int ret = 0;
 
     if (redirect_nested_fault( context, info, teb )) return 1;
+    /* Another signal came at the same moment: its handler is about to start, and the fault is
+     * reported there. Let it run; the thread then faults again at the right place. */
+    if (ip == signal_entry && (addr - taken_page < PAGE || addr - released_page < PAGE)) return 1;
 
     inside++;   /* before reading taken_page: see free_threads() */
     page = taken_page;
@@ -652,6 +657,23 @@ static bool take_page( uintptr_t page )
     return taken;
 }
 
+/* Where is a thread?  It tells us itself, in a signal handler: under Rosetta, thread_get_state()
+ * can crash or hang the process when a signal comes for the thread at that moment. */
+static _Atomic(pthread_t) asked_thread;
+static _Atomic uintptr_t asked_ip;
+
+static uintptr_t ask_position( pthread_t thread )
+{
+    int i;
+
+    asked_ip = 0;
+    asked_thread = thread;
+    if (!pthread_kill( thread, SIGUSR2 ))
+        for (i = 0; i < 20 && !asked_ip; i++) usleep( 100 );
+    asked_thread = NULL;
+    return asked_ip;
+}
+
 static void take_page_handler( int sig, siginfo_t *info, void *context )
 {
     unsigned int current = request;     /* first: the exchange fails if the rest belongs to a later one */
@@ -659,7 +681,9 @@ static void take_page_handler( int sig, siginfo_t *info, void *context )
     uintptr_t page = wanted_page;
     int saved_errno = errno;
 
-    (void)sig; (void)info; (void)context;
+    (void)sig; (void)info;
+    if (asked_thread && pthread_equal( asked_thread, pthread_self() ))
+        asked_ip = ((ucontext_t *)context)->uc_mcontext->__ss.__rip;
     if (PHASE( current ) == WANTED && pthread_equal( thread, pthread_self() ) &&
         atomic_compare_exchange_strong( &request, &current, REQUEST( current ) | READY ))
     {
@@ -707,6 +731,13 @@ static bool take_while_paused( uintptr_t page, pthread_t thread )
         mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
 
         if (!paused[i]) continue;
+        if (page)       /* asleep for a while, so not on the page: read no more registers than necessary */
+        {
+            thread_extended_info_data_t info;
+            mach_msg_type_number_t info_size = THREAD_EXTENDED_INFO_COUNT;
+            if (!thread_info( list[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &info_size ) &&
+                info.pth_run_state == TH_STATE_WAITING && !info.pth_cpu_usage) continue;
+        }
         if (thread_get_state( list[i], x86_THREAD_STATE64, (thread_state_t)&regs, &size ))
         {
             /* A thread that has not run yet has no state. It is paused, so it cannot be on the page. */
@@ -771,6 +802,25 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
 
 struct candidate { uintptr_t page; pthread_t thread; int hits, changes; };
 
+/* Has the thread used a tenth of a core or more since the last call for it? */
+static bool is_busy( mach_port_t port, double used )
+{
+    static struct { mach_port_t port; double used, when; } last[256];
+    static int count;
+    const double when = now();
+    bool busy = false;
+    int i;
+
+    for (i = 0; i < count && last[i].port != port; i++) ;
+    if (i == 256) i = count = 0;
+    if (i < count) busy = used - last[i].used > 0.1 * (when - last[i].when);
+    else count++;
+    last[i].port = port;
+    last[i].used = used;
+    last[i].when = when;
+    return busy;
+}
+
 /* Where do the threads run?  Only pages the program may both write and run. */
 static int find_candidates( struct candidate *list )
 {
@@ -783,16 +833,18 @@ static int find_candidates( struct candidate *list )
         take_sample( &s );
         for (i = 0; i < s.count; i++)
         {
-            x86_thread_state64_t regs;
-            mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
+            thread_extended_info_data_t info;
+            mach_msg_type_number_t size = THREAD_EXTENDED_INFO_COUNT;
             pthread_t thread;
             uintptr_t page;
 
-            if (thread_get_state( s.ports[i], x86_THREAD_STATE64, (thread_state_t)&regs, &size )) continue;
-            page = regs.__rip & ~(PAGE - 1);
+            /* Only busy threads: the signal ends sleep() and the like early. */
+            if (thread_info( s.ports[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &size ) ||
+                strstr( info.pth_name, "rosetta" ) || !is_busy( s.ports[i], (info.pth_user_time + info.pth_system_time) / 1e9 )) continue;
+            if (!(thread = pthread_from_mach_thread_np( s.ports[i] ))) continue;
+            page = ask_position( thread ) & ~(PAGE - 1);
             if (page < 0x10000 || page >> 47) continue;
             if ((host.page_prot( (void *)page ) & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC)) continue;
-            if (!(thread = pthread_from_mach_thread_np( s.ports[i] ))) continue;
             /* by thread too: the one that is there most has to take the page */
             for (j = 0; j < count && (list[j].page != page || list[j].thread != thread); j++) ;
             if (j == MAX_PAGES) continue;
@@ -921,6 +973,8 @@ const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_
     ptr = mmap( NULL, MAX_THREADS * sizeof(*threads), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
     if (ptr == MAP_FAILED) return NULL;
     threads = ptr;
+    signal_entry = (uintptr_t)dlsym( RTLD_DEFAULT, "_sigtramp" );
+    if (!signal_entry) say( "_sigtramp not found\n" );
     blink_system.mode = XED_MACHINE_MODE_LONG;
     pthread_mutex_init( &blink_system.sig_lock, NULL );
 

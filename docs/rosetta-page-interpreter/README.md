@@ -159,6 +159,8 @@ of memory were the same at the end as in a run without the interpreter.
 | Take the page while holding Wine's memory lock | Otherwise Wine can change its protection at the same moment and undo it |
 | Change protections around the page, never with execute permission on it first | Another thread could start to run on it in between |
 | Forget the page when the program frees it | The address can belong to something else later |
+| Find out where a thread is by asking it in a signal handler, not with `thread_get_state` | Under Rosetta that call can abort or hang the process when a signal comes for the thread at the same moment, with no code of ours involved. Without a signal, 4 runs of more than 83,000 reads each were fine. The pause still reads registers, but only of threads that are not asleep. Test: `takeover.c signals` |
+| Resume when a fault on the page is reported at `_sigtramp` | Another signal came at the same moment. Its handler runs first, then the thread faults again at the right place. Without this the fault counts as the program's own. Test: `flow.c` with `signals` |
 | Give the page back when the trap flag is set | Only the processor can raise the single-step exception |
 | A nested fault handler returns into `landing()` | Under Rosetta, `siglongjmp` out of a nested handler breaks the process |
 | Look for the page whose bytes change | Samples alone can lead to wrong pages first |
@@ -173,7 +175,10 @@ of memory were the same at the end as in a run without the interpreter.
 - BlackCipher started after the page was given back, so whether it accepts a page
   without execute permission is unknown.
 - If taking the page needs a lock that a paused thread holds, the pause ends after 5 ms and the page is taken without it. Another thread on the page at that moment would still make Rosetta abort. Not seen in the tests.
-- `GetThreadContext` and `SuspendThread` on an interpreted thread wait up to about 40 ms. Not tested.
+- `takeover.c late` ended once in Rosetta's `unexpectedly need to EmulateForward` in about 210 runs with this version, and not at all in
+  about 210 with the one before (`b0a0ea9`). The cause is not known, and neither is whether the older one can do it too.
+- The signal that asks a thread for its position ends a `sleep()` in it early. Only threads that use a tenth of a core or more get it.
+- `GetThreadContext` and `SuspendThread` on an interpreted thread wait up to about 40 ms: a test program stopped one 1,601 times in 8 s, and always saw an address of its own.
 - A page whose thread never answers the signal is asked for again until the detector ends (10 minutes).
 - Most SSE instructions were not compared with Rosetta.
 - `movsxd r32` without REX.W and the flags of a failed `cmpxchg` differ between Rosetta and Blink.

@@ -1,9 +1,10 @@
-/* Usage: flow LIBRARY SEED COUNT [KIND]
+/* Usage: flow LIBRARY SEED COUNT [KIND|signals]
  * Random programs of 60 pieces in random places on the page and its neighbours, joined by
- * jumps, calls, returns and loops (KIND: only one of them). Each runs natively and then with the page
+ * jumps, calls, returns and loops (KIND: only one of them; signals: with another thread that sends signals all the time). Each runs natively and then with the page
  * taken; registers, flags and memory must be the same. */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +29,16 @@ static int pp(void *a) {
 }
 static void rs(void *a) { mprotect((void *)((uintptr_t)a & ~4095ul), 4096, 7); }
 static int prog, phase, only = -1;
+static _Atomic int stop, signals;
+static pthread_t main_thread;
+static void count_signal(int s) { signals++; }
+static void *send_signals(void *a) {
+    while (!stop) {
+        pthread_kill(main_thread, SIGUSR1);
+        usleep(20);
+    }
+    return 0;
+}
 static void h(int s, siginfo_t *i, void *c) {
     if (ops && ops->fault(c, i, (void *)0x1234))
         return;
@@ -128,12 +139,22 @@ int main(int ac, char **v) {
     cyder_page_interp_start_func st =
         (cyder_page_interp_start_func)dlsym(dlopen(v[1], RTLD_NOW), "cyder_page_interp_start");
     int n = atoi(v[3]), bad = 0;
-    if (ac > 4)
+    int with_signals = ac > 4 && !strcmp(v[4], "signals");
+    if (ac > 4 && !with_signals)
         only = atoi(v[4]);
     rs_ = strtoull(v[2], 0, 10) * 0x9e3779b97f4a7c15ull | 1;
     static u8 code[3][0x3000];
     static u64 m0[256], m1[256], mi[256];
     ops = st(&host);
+    pthread_t sender;
+    if (with_signals) {
+        struct sigaction u = {0};
+        u.sa_handler = count_signal;
+        u.sa_flags = SA_ONSTACK | SA_RESTART;
+        sigaction(SIGUSR1, &u, 0);
+        main_thread = pthread_self();
+        pthread_create(&sender, 0, send_signals, 0);
+    }
     for (int q = 0; q < n; q++) {
         for (int k = 0; k < 256; k++)
             mi[k] = R();
@@ -304,6 +325,12 @@ int main(int ac, char **v) {
                     printf("program %d: slot %d native %llx copy %llx\n", q, k, m0[k], m1[k]);
                 break;
             }
+    }
+    stop = 1;
+    if (with_signals) {
+        pthread_join(sender, 0);
+        printf("%d signals, ", signals);
+        bad += !signals;
     }
     printf("seed %s: %d programs, %d wrong\n", v[2], n, bad);
     return !!bad;

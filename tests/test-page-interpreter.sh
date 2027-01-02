@@ -83,8 +83,9 @@ pids=()
 for seed in 1 2 3; do
   "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$seed.log" & pids+=("$!")
   "$TMP_DIR/flow" "$LIBRARY" "$seed" 100 >"$TMP_DIR/flow-$seed.log" & pids+=("$!")
+  "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 60 signals >"$TMP_DIR/flow-signals-$seed.log" & pids+=("$!")
 done
-for mode in fixed freed late shared locked; do
+for mode in fixed freed late shared locked signals; do
   "$TMP_DIR/takeover" "$LIBRARY" "$mode" >"$TMP_DIR/takeover-$mode.log" 2>&1 & pids+=("$!")
 done
 status=0

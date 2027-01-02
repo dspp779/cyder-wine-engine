@@ -1,10 +1,11 @@
 /* How the library takes a page and lets go of it, without Wine.
- * Usage: takeover LIBRARY fixed|late|freed|shared|locked
+ * Usage: takeover LIBRARY fixed|late|freed|shared|locked|signals
  *   fixed: single steps, a write to the running instruction, and protection changes
  *   late:  the signal that asks a thread to take its page arrives late
  *   freed: the program frees the page while it is taken
  *   shared: two threads run on the page; Rosetta aborts if one is on it when the other takes it
- *   locked: the same, and the other thread often holds the memory lock when it is paused */
+ *   locked: the same, and the other thread often holds the memory lock when it is paused
+ *   signals: signals come for the thread while the library looks for its page */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -154,7 +155,8 @@ static double now( void )
 static bool late;
 
 /* If late: "server calls" of 400 to 700 ms, longer than the library waits. The signal
- * then arrives while the library asks the other thread. */
+ * then arrives while the library asks the other thread. In between the signal comes through,
+ * because the library also uses it to find out where the thread is. */
 static void *run( void *page )
 {
     unsigned int seed = (uintptr_t)page >> 12;
@@ -163,7 +165,10 @@ static void *run( void *page )
     use_signal_stack();
     while (!stop)
     {
-        double end = now() + 0.4 + rand_r( &seed ) % 300 / 1e3;
+        double open_end = now() + rand_r( &seed ) % 100 / 1e3, end;
+
+        while (late && !stop && now() < open_end) ((void (*)(void))page)();
+        end = now() + 0.4 + rand_r( &seed ) % 300 / 1e3;
 
         if (late) block( SIG_BLOCK );
         do ((void (*)(void))page)(); while (!stop && now() < end);
@@ -178,6 +183,7 @@ static int test_late( void )
     int bad = 0;
 
     late = true;
+    *(int *)(PAGE_A + 1) = *(int *)(PAGE_B + 1) = 500;      /* short calls, to keep to the times in run() */
     pthread_create( &a, NULL, run, PAGE_A );
     pthread_create( &b, NULL, run, PAGE_B );
     sleep( 12 );
@@ -223,6 +229,29 @@ static int test_shared( void )
     bad |= check( "times the page was taken", taken_a, taken_a > 0 );
     bad |= check( "pages taken by a thread they were not meant for", wrong_thread, !wrong_thread );
     return bad;
+}
+
+static _Atomic int signals;
+static void count_signal( int sig ) { signals++; }
+
+static int test_signals( void )
+{
+    struct sigaction action = { 0 };
+    pthread_t a;
+    int i;
+
+    action.sa_handler = count_signal;
+    action.sa_flags = SA_ONSTACK | SA_RESTART;
+    sigaction( SIGUSR1, &action, NULL );
+    pthread_create( &a, NULL, run, PAGE_A );
+    for (i = 0; i < 20000 && !taken_a; i++)
+    {
+        usleep( 500 );
+        if (thread_a) pthread_kill( thread_a, SIGUSR1 );
+    }
+    stop = 1;
+    pthread_join( a, NULL );
+    return check( "page taken in spite of signals", signals, taken_a > 0 && signals > 0 );
 }
 
 static int test_freed( void )
@@ -277,5 +306,6 @@ int main( int argc, char **argv )
     if (!strcmp( argv[2], "late" )) return test_late();
     use_lock = !strcmp( argv[2], "locked" );
     if (use_lock || !strcmp( argv[2], "shared" )) return test_shared();
+    if (!strcmp( argv[2], "signals" )) return test_signals();
     return test_freed();
 }
