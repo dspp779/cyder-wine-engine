@@ -122,6 +122,15 @@ CXCOMPATDB="$WINE_INSTALL/lib/wine/x86_64-unix/cxcompatdb.so"
   echo "Missing Cyder cxcompatdb at $CXCOMPATDB — run scripts/build-cyder-cxcompatdb.sh." >&2
   exit 1
 }
+# An ntdll with the page interpreter hook needs the library.
+check_page_interpreter() {
+  local root="$1" file=lib/wine/x86_64-unix/cyder-pageinterp.so
+  grep -aFq 'cyder-pageinterp.so' "$root/lib/wine/x86_64-unix/ntdll.so" 2>/dev/null || return 0
+  [[ -f "$root/$file" ]] && return 0
+  echo "Missing cyder-pageinterp.so: $root/$file — run scripts/build-cyder-page-interpreter.sh." >&2
+  return 1
+}
+check_page_interpreter "$WINE_INSTALL" || exit 1
 if [[ "$FORMAT" == "zst" ]]; then
   ZSTD_BIN="$(cyder_find_zstd 2>/dev/null || true)"
   [[ -x "$ZSTD_BIN" ]] || {
@@ -336,6 +345,7 @@ if [[ "$PE_SIGNING_ENABLED" -eq 1 && "$DRY_RUN" -ne 1 ]]; then
 fi
 bash "$SCRIPT_DIR/sign-wine.sh" --root "$ENGINE_TREE" --entitlements "$ENTITLEMENTS_PLIST"
 
+check_page_interpreter "$ENGINE_TREE" || exit 1
 PACKED_CXCOMPATDB="$ENGINE_TREE/lib/wine/x86_64-unix/cxcompatdb.so"
 [[ -f "$PACKED_CXCOMPATDB" ]] || {
   echo "Refusing to pack without Cyder cxcompatdb.so" >&2

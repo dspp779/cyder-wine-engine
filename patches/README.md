@@ -27,32 +27,33 @@ Patch order for the CX26.3 / Wine 11.0 Cyder engine:
 20. `cyder-wined3d-gl-sm5-feature-level-11.patch`
 21. `cyder-ntdll-native-ddraw-path.patch`
 22. `cyder-ntdll-mono-gs-last-error.patch`
-23. `cyder-wpcap-pcap-init-availability.patch`
-24. `maplestory-cx26-message-wait-handoff.patch`
-25. `maplestory-cx26-kernelbase-charprev-null.patch`
-26. `maplestory-cx26-win32u-spi-sticky-filter-keys.patch`
-27. `maplestory-cx26-core.patch`
-28. `maplestory-cx26-window-resizable-flag.patch`
-29. `maplestory-cx26-tmp-module-name.patch`
-30. `maplestory-cx26-dbghelp-dwarf-guard.patch`
-31. `maplestory-cx26-d3d11-shared-texture-test.patch`
-32. `maplestory-cx26-d3dmetal-legacy-surface.patch`
-33. `maplestory-cx26-plain-metal-layer.patch`
-34. `maplestory-cx26-d3d11-full-clear.patch`
-35. `maplestory-cx26-dxgi-shared-handle.patch`
-36. `maplestory-cx26-texture-user-memory-reload.patch`
-37. `maplestory-cx26-blackxchg-foreground.patch`
-38. `maplestory-cx26-fullscreen-restore.patch`
-39. `maplestory-cx26-no-sched-yield.patch`
-40. `maplestory-cx26-file-cache-adaptive.patch`
-41. `maplestory-cx26-file-cache-capacity.patch`
-42. `maplestory-cx26-wz-readahead.patch`
-43. `maplestory-cx26-io-ring.patch`
-44. `maplestory-cx26-io-ring-arm.patch`
-45. `maplestory-cx26-io-summary.patch`
-46. `maplestory-cx26-io-timeline.patch`
-47. `maplestory-cx26-io-cache-stats.patch`
-48. `maplestory-cx26-section-map-summary.patch`
+23. `cyder-ntdll-page-interpreter.patch`
+24. `cyder-wpcap-pcap-init-availability.patch`
+25. `maplestory-cx26-message-wait-handoff.patch`
+26. `maplestory-cx26-kernelbase-charprev-null.patch`
+27. `maplestory-cx26-win32u-spi-sticky-filter-keys.patch`
+28. `maplestory-cx26-core.patch`
+29. `maplestory-cx26-window-resizable-flag.patch`
+30. `maplestory-cx26-tmp-module-name.patch`
+31. `maplestory-cx26-dbghelp-dwarf-guard.patch`
+32. `maplestory-cx26-d3d11-shared-texture-test.patch`
+33. `maplestory-cx26-d3dmetal-legacy-surface.patch`
+34. `maplestory-cx26-plain-metal-layer.patch`
+35. `maplestory-cx26-d3d11-full-clear.patch`
+36. `maplestory-cx26-dxgi-shared-handle.patch`
+37. `maplestory-cx26-texture-user-memory-reload.patch`
+38. `maplestory-cx26-blackxchg-foreground.patch`
+39. `maplestory-cx26-fullscreen-restore.patch`
+40. `maplestory-cx26-no-sched-yield.patch`
+41. `maplestory-cx26-file-cache-adaptive.patch`
+42. `maplestory-cx26-file-cache-capacity.patch`
+43. `maplestory-cx26-wz-readahead.patch`
+44. `maplestory-cx26-io-ring.patch`
+45. `maplestory-cx26-io-ring-arm.patch`
+46. `maplestory-cx26-io-summary.patch`
+47. `maplestory-cx26-io-timeline.patch`
+48. `maplestory-cx26-io-cache-stats.patch`
+49. `maplestory-cx26-section-map-summary.patch`
 
 `w1-win32u-vulkan-soname.patch` is not part of the default patch set. It is a
 special-case build-only fallback for CX26 source trees where `win32u/vulkan.c`
@@ -223,6 +224,16 @@ the same TEB-based read. Writing the error into `%gs:0x68` instead was
 rejected: it would corrupt the host `gmtime()` buffer pointer.
 `CYDER_MONO_GS_LASTERROR=0` disables it. `WINEDEBUG=trace+module` logs the
 number of rewritten sites.
+
+`cyder-ntdll-page-interpreter.patch` shortens the start of Mabinogi's client from about 230 s to
+12 s (CyderBits #73). Its protection sorts a list with code and variables on the same 4 KB
+page, which Rosetta translates again after every write. The patch adds the hooks to
+ntdll's Mac side; the code that runs the block with that page from copies is the separate `cyder-pageinterp.so`, built from
+`runtime/page-interpreter/` by `scripts/build-cyder-page-interpreter.sh`.
+It is loaded only under Rosetta, in a 64-bit `client.exe` that has `Mabinogi.exe` next to
+it. `CYDER_PAGE_INTERP=0` disables it and `CYDER_PAGE_INTERP=<program>.exe` uses it for
+that program instead. See
+[`docs/rosetta-page-interpreter/README.md`](../docs/rosetta-page-interpreter/README.md).
 
 `cyder-ntdll-native-ddraw-path.patch` adds `native-ddraw-path-v1` independently
 of CompatDB. PE ntdll snapshots `CYDER_DDRAW_PATH` once before imports and
@@ -439,6 +450,7 @@ strings as “already applied”:
 | `cyder-wined3d-gl-sm5-feature-level-11.patch` | `CyderGLShaderModel5` (`dlls/wined3d/wined3d_main.c`) |
 | `cyder-ntdll-native-ddraw-path.patch` | `CYDER_NATIVE_DDRAW_PATH_V1` (`dlls/ntdll/loader.c`) |
 | `cyder-ntdll-mono-gs-last-error.patch` | `cyder: mono gs LastErrorValue` (`dlls/ntdll/loader.c`) |
+| `cyder-ntdll-page-interpreter.patch` | `init_cyder_page_interp();` (`dlls/ntdll/unix/loader.c`) |
 | `cyder-wpcap-pcap-init-availability.patch` | `pcap_init() is macOS 12.1+` (`dlls/wpcap/unixlib.c`) |
 | `maplestory-cx26-message-wait-handoff.patch` | `MapleStoryPort: preserve one driver wait result` (`dlls/win32u/message.c`) |
 | `maplestory-cx26-kernelbase-charprev-null.patch` | `MapleStoryPort: CharPrev NULL start` (`dlls/kernelbase/string.c`) |
