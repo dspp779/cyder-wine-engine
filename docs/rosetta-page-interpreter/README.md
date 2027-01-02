@@ -86,13 +86,16 @@ Apple M4, macOS 27.2.1, 2027-01-02.
 | | No fix | Interpreter | Copies |
 |---|---|---|---|
 | Client without an account, until it ends by itself | 228 s | 37 s | 8, 9 and 10 s |
-| With an account, client started to window | about 230 s | 38 to 40 s | 12 s (one login, with the prototype) |
+| With an account, client started to window | about 230 s | 38 to 40 s | 11 s (one login); 12 s with the prototype (one login) |
 
 - The import table, work page and sort buffer at the end were identical to a run without the library in all three runs. Of the
   variables only the working number described below differed.
-- In the login the page was given back after 5 s and the memory after 6 s, before BlackCipher started (9 s). The game stayed
-  connected at character selection for 16 min 16 s and was closed normally. The game world was not entered.
-- The code was cleaned up after that login, and the distance check in "Copies" was added. This version has not been used with an account.
+- In the login with this code the game stayed connected at character selection for 8 min 30 s and was closed normally. The page
+  was given back and the copies were freed.
+- In the login with the prototype the page was given back after 5 s and the memory after 6 s, before BlackCipher started (9 s). The game stayed
+  connected at character selection for 16 min 16 s and was closed normally.
+- The game world was not entered in either login.
+- Between the two logins the code was cleaned up and the distance check in "Copies" was added.
 
 ### Interpreter only
 
