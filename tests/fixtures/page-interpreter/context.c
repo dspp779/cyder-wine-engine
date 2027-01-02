@@ -1,8 +1,11 @@
 /* A thread runs on a page that it writes to, while another stops it and reads its registers.
- * Then the page goes quiet: no memory of ours may be left. */
+ * In between the time is over and the page is given back. At the end no memory of ours may be left. */
 #include <stdio.h>
 #include <windows.h>
 static unsigned char *P;
+/* in a section that is writable and executable, as in Mabinogi's client */
+__asm__(".section .both,\"xw\"\n.balign 4096\nblock: .fill 0x5000,1,0\n.text");
+extern unsigned char block[];
 static volatile LONG stop, calls;
 static DWORD WINAPI worker(void *x) {
     while (!stop) {
@@ -14,7 +17,7 @@ static DWORD WINAPI worker(void *x) {
 static void regions(const char *when) {
     MEMORY_BASIC_INFORMATION i;
     SIZE_T both = 0, code = 0, big = 0;
-    for (char *a = (char *)0x146b00000; a < (char *)0x1a0000000 && VirtualQuery(a, &i, sizeof i);
+    for (char *a = (char *)0x141000000; a < (char *)0x1a0000000 && VirtualQuery(a, &i, sizeof i);
          a = (char *)i.BaseAddress + i.RegionSize)
         if (i.State == MEM_COMMIT) {
             big += i.RegionSize;
@@ -33,14 +36,11 @@ int main(void) {
                                          0xff, 0xc9, 0x75, 0xf1, 0xc3,    /* dec ecx; jnz 5; ret */
                                          0x48, 0x83, 0xc0, 0x01, 0xc3};   /* add rax,1; ret */
     setbuf(stdout, 0);
-    P = VirtualAlloc((void *)0x146A10000, 0x5000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-    if (!P)
-        return puts("alloc failed"), 1;
-    P += 0x3000;
+    P = block + 0x3000;
     memcpy(P, code, sizeof code);
     regions("start");
     HANDLE h = CreateThread(0, 0, worker, 0, 0, 0);
-    Sleep(3000); /* until the page is taken */
+    Sleep(200);
     DWORD t = GetTickCount();
     int looks = 0, on_page = 0, ours = 0, other = 0;
     while (GetTickCount() - t < 8000) {
@@ -51,7 +51,7 @@ int main(void) {
             looks++;
             if (c.Rip - (DWORD64)P < 4096)
                 on_page++;
-            else if (c.Rip - 0x146b00000 < 0x59500000)
+            else if (c.Rip - 0x141000000 < 0x5f000000)
                 ours++;
             else
                 other++;
@@ -70,7 +70,7 @@ int main(void) {
            looks, on_page, other, ours, ours ? "WRONG" : "OK");
     printf("count %lu of %lu %s\n", *(DWORD *)(P + 0x800), (DWORD)calls * 1600,
            *(DWORD *)(P + 0x800) == (DWORD)calls * 1600 ? "OK" : "WRONG");
-    Sleep(5000);
+    Sleep(12000);
     regions("quiet");
     ((void (*)(void))P)();
     puts("called again OK");

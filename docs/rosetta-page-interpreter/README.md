@@ -12,36 +12,37 @@ each time, about 19,000 times slower than normal. Before it opens a window, Mabi
 protection sorts name lists with its working variables next to its code, on page
 `0x146A13000`. On Windows this takes no noticeable time.
 
+The page is in a section of the client that is both writable and executable: 2,650 pages, 10 MB. About 100 of them run
+during the start, and a few others are written to now and then as well.
+
 ## What it does
 
-1. A thread watches Rosetta's `com.apple.rosetta.exceptionserver` thread. When that uses more than
-   12% of a core, it samples where the program's threads run, and considers only pages the program
-   may both write and run. Of those it tries first the one whose bytes change most often in ten looks, 2 ms
-   apart. If none changes, it goes by where most samples were.
-2. The thread that uses the page takes away its execute permission, on the Mac side
-   only. Rosetta has nothing to translate there, so writes run at full speed. Windows
-   still reports the page as executable and no byte of the program changes.
-3. The next jump into the page raises a fault. The fault handler copies the code that is about to run to an area of our
+1. Before the program starts, the largest block of memory that is both writable and executable loses its execute permission,
+   on the Mac side only. Rosetta has nothing to translate there, so writes run at full speed. Windows still reports
+   the block as executable and no byte of the program changes.
+2. A jump into the block raises a fault. The fault handler copies the code that is about to run to an area of our
    own, and Rosetta runs the copy.
-4. The page is kept only if Rosetta's thread goes quiet, not counting up to 12 us for each fault of ours. Otherwise it is given back.
-5. A page unused for two seconds gets the protection Wine has on record. If Rosetta is quiet then, the copies are freed
-   and the detector ends. Otherwise it looks for another page for up to 60 s. If it never took a page, it ends after ten minutes.
+3. The block gets the protection Wine has on record after two seconds without such a fault, and 5 s after the start in any case.
+   Then the copies are freed. Mabinogi uses the block until about 3 s after the start.
 
-Code that cannot be copied gets the page back. That is as slow as without this library, but right.
+Code that cannot be copied gets the whole block back at once. That is as slow as without this library, but right.
+
+**The permission is never taken away while the program runs.** Rosetta aborts if another thread is on a page at that moment.
+At the start there is only one thread, and it is in the library. Giving the permission back is safe at any time.
 
 ### Copies
 
 Rosetta is slow because code runs on a page that is written to. A copy on another page has the same effect at full speed, as
 long as it is never out of date.
 
-- Code is copied in blocks of up to 48 instructions, from the page and from the module around it. Blocks are joined as they are found.
+- Code is copied in blocks of up to 48 instructions, from the block and from the module around it. Blocks are joined as they are found.
 - The program's bytes are read once for each block. The copy is made from them, and compares them with the memory each time before it runs,
   and again after an instruction that may have written to the rest of the block. When they differ, it is copied again.
 - Only jumps, calls and returns are rewritten, and `lea` of an address that is too far away. Registers and the return
   addresses on the stack are the real ones.
 - A fault or signal inside a copy is shown to Wine and the program with the real address and registers.
-- The memory is writable or executable, never both. Each thread that uses the page gets 17.5 MB of address space from Wine when it first
-  comes there, as close to the program as possible, so that Windows functions see it too. Mabinogi uses one, and about 4.5 MB of it. A full
+- The memory is writable or executable, never both. Each thread that uses the block gets 17.5 MB of address space from Wine when it first
+  comes there, as close to the program as possible, so that Windows functions see it too. Mabinogi uses one, and about 6 MB of it. A full
   area is emptied and used again.
 - To see whether a thread is still in a copy, the copies are made not executable for a moment; a thread in one goes back to the
   real address.
@@ -58,41 +59,47 @@ Other programs do not load the library, and Intel Macs never do.
 |---|---|
 | `CYDER_PAGE_INTERP=0` | Off |
 | `CYDER_PAGE_INTERP=<program>.exe` | On for that program instead of Mabinogi |
-| `CYDER_PAGE_INTERP_LOG=<file>` | Append what the detector does to this file |
-| `CYDER_PAGE_INTERP_PAGE=<hex>` | For tests: this page from the start, no detector |
+| `CYDER_PAGE_INTERP_LOG=<file>` | Append what the library does to this file |
+| `CYDER_PAGE_INTERP_PAGE=<hex>` | For tests: only this page, for as long as the program runs |
 
 ## Files
 
 | Where | What |
 |---|---|
 | `patches/cyder-ntdll-page-interpreter.patch` | Hooks in ntdll's Mac side; no Windows DLL changes |
-| `runtime/page-interpreter/page_interp.c` | Fault handler and detector |
+| `runtime/page-interpreter/page_interp.c` | Fault handler; takes the block and gives it back |
 | `runtime/page-interpreter/page_copies.h` | Copies |
 | `runtime/page-interpreter/insn.h` | Lengths of instructions |
 | `scripts/build-cyder-page-interpreter.sh` | Builds the library |
 | `tests/test-page-interpreter.sh` | Wiring, patch round-trip, and everything below that needs no Wine |
 
-No code from other projects.
+No code from other projects. `try_lock` and `unlock` in the hooks are not used by this version.
 
 ## Results
 
 Apple M4, macOS 27.2.1, 2027-01-02.
 
-| | No fix | This version | Earlier versions with copies |
-|---|---|---|---|
-| Client without an account, until it ends by itself | 228 s | 10, 9 and 9 s | 8, 9 and 10 s |
-| With an account, client started to window | about 230 s | not tested | 11 s and 12 s (one login each) |
+| | No fix | This version |
+|---|---|---|
+| Client without an account, until it ends by itself | 228 s | 9, 9 and 9 s |
+| With an account, client started to window | about 230 s | 12 s (one login) |
 
 - **Memory:** import table, variables, work page and sort buffer at the end were identical to a run without the library in all three runs.
+- **Login:** done with the prototype of this version, which differs in cleanup and in what happens if the program frees a part of the block.
+  The block was last used 3.1 s after the start and given back after 5.1 s. BlackCipher started after 11 s. The game stayed
+  connected at character selection for 8 min 28 s and was closed normally. The game world was not entered.
+- **Stress:** `takeover.c shared` 120 runs, `killed` 40, `part` 40: no abort.
 - **Instruction lengths:** compared with the decoder of Blink, used by earlier versions: 0 differences in 120,843 instructions
   that Mabinogi's client ran from copies. In 17 million random ones only `mov` to and from control and debug
   registers differed; those are refused now. LLVM agreed on 54,000 random ones, apart from prefixes it prints on their own.
-- **The interpreter was not needed:** the earlier version never used it in that client.
-- **Right page kept at the first try** in all six starts with the rule in step 4. The rule before it compared Rosetta's load before and after, and
-  turned the right page away once in both logins; the second try worked.
-- **Logins** with the earlier versions: the game stayed connected at character selection for 8 min 30 s and 16 min 16 s and was
-  closed normally. In the second one the page was given back after 5 s and the memory after 6 s, before BlackCipher started (9 s).
-  The game world was not entered.
+
+### Tried and given up
+
+| Idea | Result |
+|---|---|
+| Interpret the page | 37 s instead of 9 s, and needs an interpreter |
+| Find the page while the program runs, by watching Rosetta's `com.apple.rosetta.exceptionserver` thread and sampling the program's threads | As fast, but twice the code in `page_interp.c`, and a rare abort when the page is taken |
+| Each page of the block either writable or executable, and only the one that switches most runs from copies | Finds the page after 0.6 s. With a second thread on the page Rosetta aborted in 40 of 40 runs. Switching only while other threads sleep did not help |
 
 ### Problems found in earlier versions, each with a test that failed on them
 
@@ -103,6 +110,7 @@ Apple M4, macOS 27.2.1, 2027-01-02.
 | The same for writes through `r12` | `flow.c` |
 | A thread that was ended in the fault handler made the next one that came to the page hang | `takeover.c killed` |
 | After about 58 random programs the area was full, and the rest of them were interpreted without notice | `flow.c`, now with 200 programs |
+| A page was taken while the program ran. Rosetta aborted once in 375 test runs, and the right page had to be guessed | `takeover.c shared`: the block is taken before the program starts |
 
 ### Anti-cheat sessions
 
@@ -114,48 +122,32 @@ cure it. The cause is not known. Sessions at character selection were not cut of
 
 | Rule | Why |
 |---|---|
-| The thread that uses the page takes it | Done from another thread, Rosetta aborts with `unexpectedly need to EmulateForward` (4 of 4 runs) |
-| Pause all other threads while the page is taken, and only take it if none of them is on it | Same abort: `takeover.c shared` ended in it in 3 of 3 runs without the pause and in 0 of 14 with it |
-| The thread that pauses them takes no lock, and ends the pause after 5 ms at most | A paused thread may hold a lock of Wine or Rosetta |
-| Skip a paused thread that has no registers to read and has used no processor time, but no other one that cannot be read | It has not run, so it is not on the page. Counting it kept the page from being taken. No test program reproduces such a thread: `thread_create` and `pthread_create_suspended_np` give readable registers |
-| Number each request to take a page, and let only the thread it names answer | Wine blocks the signal during server calls, so it can arrive when another page is being tried. Without the check, `takeover.c late` ended in the same abort in one of two runs |
-| Take the page while holding Wine's memory lock | Otherwise Wine can change its protection at the same moment and undo it |
-| Change protections around the page, never with execute permission on it first | Another thread could start to run on it in between |
-| Forget the page when the program frees it | The address can belong to something else later |
-| Find out where a thread is by asking it in a signal handler, not with `thread_get_state` | Under Rosetta that call can abort or hang the process when a signal comes for the thread at the same moment, with no code of ours involved. Without a signal, 4 runs of more than 83,000 reads each were fine. The pause still reads registers, but only of threads that are not asleep. Test: `takeover.c signals` |
-| Resume when a fault on the page is reported at `_sigtramp` | Another signal came at the same moment. Its handler runs first, then the thread faults again at the right place. Without this the fault counts as the program's own. Test: `flow.c` with `signals` |
-| Give the page back when the trap flag is set | Only the processor can raise the single-step exception |
-| Look for the page whose bytes change | Samples alone can lead to wrong pages first |
-| Read the program's bytes once for each block | See the problems above |
+| Never take the execute permission away while the program runs | Rosetta aborts with `unexpectedly need to EmulateForward` if another thread is on the page |
+| Give the block back before BlackCipher starts, at 9 to 11 s | Whether it accepts a block without execute permission is unknown |
+| Change protections around the block, never with execute permission on it first | A thread could start to run there in between, and taking the permission away again would abort |
+| Give back the whole block when the program frees a part of it | The address can belong to something else later, and the rest still has to run. Test: `takeover.c part` |
+| Do not ask for another thread's registers with `thread_get_state` | Under Rosetta that call can abort or hang the process when a signal comes for the thread at the same moment, with no code of ours involved |
+| Resume when a fault in the block is reported at `_sigtramp` | Another signal came at the same moment. Its handler runs first, then the thread faults again at the right place. Without this the fault counts as the program's own. Test: `flow.c` with `signals` |
+| Give the block back when the trap flag is set | Only the processor can raise the single-step exception |
+| Read the program's bytes once for each block of code | See the problems above |
 | No endless wait for a thread in the fault handler | It may have been ended there. After 2 s the memory is left in place instead of freed |
 | Forget where the copies were 10 s after freeing them | The program may get memory at the same address |
 
 ## Limits
 
-- Not tested: this version with an account, the game world with copies, playing by hand, other games, other Macs and macOS versions.
-- No help for 32-bit programs (never enabled), for pages with AVX or x87 code, or for code that really changes all the time.
-- No gain if the page is called very often from outside its module, for example generated code in memory of its own: every such call
-  costs a fault of about 5 to 20 us. `detector-test.c` takes 1.1 s for each round, about as long as without the library.
-- One page at a time.
-- An area belongs to a thread until the detector ends. At most 32 threads can use the page; after that it is given back.
-- BlackCipher started after the page was given back, so whether it accepts a page
-  without execute permission is unknown.
-- If taking the page needs a lock that a paused thread holds, the pause ends after 5 ms and the page is taken without it. Another thread on the page at that moment would still make Rosetta abort. Not seen in the tests.
-- Taking a page can still crash the program, rarely: `takeover.c late` ended in Rosetta's `unexpectedly need to EmulateForward` once in 195
-  runs, at an address on the page itself. The interpreter version takes pages with the same code and had it once in about 210. The other
-  six cases of `takeover.c` had no failure in 30 runs each. The cause is not known.
-- The signal that asks a thread for its position ends a `sleep()` in it early. Only threads that use a tenth of a core or more get it.
-- A page whose thread never answers the signal is asked for again until the detector ends (10 minutes).
+- Not tested: the game world with copies, playing by hand, other games, other Macs and macOS versions.
+- A Mac that needs more than 5 s for the slow part runs the rest of it slowly. Here it takes about 3 s.
+- Only one block, and only memory that is writable and executable when the program starts. Generated code is not helped.
+- No help for 32-bit programs (never enabled), for a block with AVX or x87 code that runs in the first seconds, or for code that really changes all the time.
+- Every call into the block from outside its module costs a fault of about 5 to 20 us. Mabinogi makes about 1,500.
+- At most 32 threads can use the block; after that it is given back.
 
 ## Programs that need Wine
 
-`tests/fixtures/page-interpreter/` also has five Windows programs. Build them with llvm-mingw, run them with
+`tests/fixtures/page-interpreter/` also has two Windows programs. Build them with llvm-mingw, run them with
 `CYDER_PAGE_INTERP=<name>.exe` and compare with `CYDER_PAGE_INTERP=0`.
 
 | Program | Expected |
 |---|---|
 | `context.c` | All lines `OK`; nothing of ours near the program at the end |
 | `safeguards.c`, with `CYDER_PAGE_INTERP_PAGE=146A13000` | Same output on and off, except the time |
-| `detector-test.c` | Page found, used, given back; one write fault. Not faster: see "Limits" |
-| `false-alarm-test.c` | Breakpoints only: the page is refused |
-| `wrong-page-first.c` | The changing page is taken, not the one with breakpoints. Not faster: see "Limits" |

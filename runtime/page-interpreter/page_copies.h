@@ -1,14 +1,14 @@
 /*
- * How a page runs that is not executable: copy the program's code from it, and from
+ * How the block runs that is not executable: copy the program's code from it, and from
  * the module around it, to an area of our own and let Rosetta run the copy. Included by page_interp.c.
  *
- * - Writes to the page drop no translation, because nothing runs there.
+ * - Writes to the block drop no translation, because nothing runs there.
  * - One area per thread. Registers and return addresses on the stack are always the real ones.
  * - The program's bytes are read once for each block. The copy is made from them, and before it runs it
  *   compares them with what is in memory, and again after an instruction that may have written to
  *   the rest of the block. A change by another thread at any moment is therefore seen.
  * - Only jumps, calls and returns are rewritten; no instruction is emulated. What cannot be
- *   copied runs at its real address; if that is on the page, the page is given back.
+ *   copied runs at its real address; if that is in the block, the block is given back.
  * - Memory is writable or executable, never both. Code that ran once is not written again, except when the
  *   area is full and all copies are dropped: links that are found later go through data.
  * - The program never sees an address in a copy: see cp_map_back().
@@ -190,7 +190,7 @@ static void cp_free_at( struct copies *s )
 }
 
 /* Signals that Wine or the program look at: never with an address inside a copy. The thread then
- * goes on at the real address, and comes back here at the next jump to the page. */
+ * goes on at the real address, and comes back here at the next jump to the block. */
 static const int cp_signals[] = { SIGUSR1, SIGFPE, SIGILL, SIGTRAP };
 static struct sigaction cp_old[4];
 static _Atomic int cp_hooked;
@@ -653,7 +653,7 @@ static void cp_map_back( struct copies *s, ucontext_t *context )
     r->__rip = e->pc && e->kind != CP_STUB ? e->pc : s->tgt;
 }
 
-/* Continue at pc: in the copy if possible, otherwise at the real address. False: not on a page without execute permission */
+/* Continue at pc: in the copy if possible, otherwise at the real address. False: not in a block without execute permission */
 static bool cp_continue2( struct copies *s, ucontext_t *context, u64 pc, uintptr_t page, u32 link );
 static bool cp_continue( struct copies *s, ucontext_t *context, u64 pc, uintptr_t page, u32 link )
 {
@@ -673,7 +673,7 @@ static bool cp_continue2( struct copies *s, ucontext_t *context, u64 pc, uintptr
     u8 *code = NULL;
     bool was_full = false;
 
-    if (taken_page != page || !page) { r->__rip = pc; return pc - page >= PAGE || taken_page != page; }
+    if (taken_block != page || !page) { r->__rip = pc; return pc - page >= block_size || taken_block != page; }
     if (pc - image_start >= image_end - image_start)
     {
         table_insert( s, pc, pc );      /* code of another module runs where it is */
@@ -695,7 +695,7 @@ static bool cp_continue2( struct copies *s, ucontext_t *context, u64 pc, uintptr
     if (!code)
     {
         r->__rip = pc;
-        return pc - page >= PAGE;
+        return pc - page >= block_size;
     }
     if (link) s->links[link] = (u64)code;
     table_insert( s, pc, (u64)code );
@@ -726,14 +726,14 @@ static int cp_fault( struct copies *s, ucontext_t *context, siginfo_t *info, uin
     if (e->kind == CP_STEP && (uintptr_t)info->si_addr == CP_TRAP)
     {
         context->uc_mcontext->__ss.__rip = e->pc;
-        if (page) give_up( page, "single step", e->pc, false );
+        if (page) give_up( page, "single step", e->pc );
         return 1;
     }
     cp_map_back( s, context );
     return 0;
 }
 
-/* The thread jumped to the page, or to an instruction that reaches into it. Returns why that cannot run as a copy, or NULL. */
+/* The thread jumped to the block, or to an instruction that reaches into it. Returns why that cannot run as a copy, or NULL. */
 static const char *cp_enter( ucontext_t *context, void *teb, uintptr_t page )
 {
     const u64 pc = context->uc_mcontext->__ss.__rip;
@@ -742,8 +742,8 @@ static const char *cp_enter( ucontext_t *context, void *teb, uintptr_t page )
     visits++;
     if (!s) return "no memory for copies near the program";
     if (!cp_continue( s, context, pc, page, 0 )) return "instruction that cannot be copied";
-    /* before the page, and not as a copy: it would fault again for ever */
-    if (context->uc_mcontext->__ss.__rip == pc && pc - page >= PAGE && taken_page == page && !cp_drain) return "instruction across the start of the page";
+    /* before the block, and not as a copy: it would fault again for ever */
+    if (context->uc_mcontext->__ss.__rip == pc && pc - page >= block_size && taken_block == page && !cp_drain) return "instruction across the start of the block";
     return NULL;
 }
 
@@ -768,7 +768,7 @@ static bool cp_wait( _Atomic int *count )
 }
 
 /* Move all threads out of the copies (watcher thread). Call cp_go_on() after it if they have to run again:
- * until then a thread that comes to the page faults over and over.
+ * until then a thread that comes to the block faults over and over.
  * Never asks for a thread's registers: Rosetta can crash when a signal comes at that moment. */
 enum cp_state { CP_EMPTY, CP_BUSY, CP_STUCK };      /* no thread was in there; one was; cannot be found out */
 static bool cp_stopped;
@@ -792,7 +792,7 @@ static void cp_go_on( void )
     cp_drain = false;
 }
 
-/* Give the memory back. No page is taken any more (watcher thread, at its end). If a thread was killed
+/* Give the memory back. The block was given back (watcher thread, at its end). If a thread was killed
  * in our handler, nothing shows when the last one has left: then the memory stays. */
 static void cp_free( void )
 {

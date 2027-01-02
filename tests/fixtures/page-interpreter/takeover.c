@@ -1,12 +1,13 @@
-/* How the library takes a page and lets go of it, without Wine.
- * Usage: takeover LIBRARY fixed|late|freed|shared|locked|signals|killed
+/* How the library takes the block and gives it back, without Wine.
+ * Usage: takeover LIBRARY fixed|shared|quiet|freed|part|killed|none
  *   fixed: single steps, a write to the running instruction, and protection changes
- *   late:  the signal that asks a thread to take its page arrives late
- *   freed: the program frees the page while it is taken
- *   shared: two threads run on the page; Rosetta aborts if one is on it when the other takes it
- *   locked: the same, and the other thread often holds the memory lock when it is paused
- *   signals: signals come for the thread while the library looks for its page
- *   killed: a thread is ended while the library copies code for it */
+ *   shared: two threads run on one page, and still do when the time is over; Rosetta aborts
+ *           if a page stops being executable while another thread is on it
+ *   quiet: nobody uses the block any more: it is given back before the time is over
+ *   freed: the program frees the block while it is taken
+ *   part:  the program frees one page of it
+ *   killed: a thread is ended while the library copies code for it
+ *   none: no memory that is writable and executable */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -20,6 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 #include "page_interp.h"
 
@@ -30,24 +32,16 @@
 
 static const struct cyder_page_interp_ops *ops;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t thread_a, thread_b;
-static _Atomic int prot_seen = RWX, restored, taken_a, taken_b, wrong_thread, traps, faults, declined, stop;
-static _Thread_local bool owner;
+static _Atomic int prot_seen = RWX, restored, traps, faults, declined, stop;
 static _Thread_local int die_at;        /* end this thread when the library asks for a protection so many times more */
 
-static int try_lock( void ) { return owner = !pthread_mutex_trylock( &lock ); }
-static void unlock( void ) { owner = false; pthread_mutex_unlock( &lock ); }
+static int try_lock( void ) { return !pthread_mutex_trylock( &lock ); }
+static void unlock( void ) { pthread_mutex_unlock( &lock ); }
 
 static int page_prot( void *addr )
 {
     if (die_at && !--die_at) pthread_exit( NULL );
     if ((uintptr_t)addr - (uintptr_t)BASE >= 0x8000) return 0;      /* not the program's memory */
-    if (owner)      /* called while the page is being taken: by the thread that runs on it? */
-    {
-        bool is_a = (uintptr_t)addr - (uintptr_t)PAGE_A < 4096;
-        if (is_a) taken_a++; else taken_b++;
-        if (!pthread_equal( pthread_self(), is_a ? thread_a : thread_b )) wrong_thread++;
-    }
     return prot_seen;
 }
 
@@ -140,14 +134,6 @@ static int test_fixed( void )
 /* mov ecx,20000; 1: inc dword [rip+0x100]; dec ecx; jnz 1b; ret: what Rosetta is slow at */
 static const uint8_t slow_code[] = { 0xb9, 0x20, 0x4e, 0, 0, 0xff, 0x05, 0x00, 0x01, 0, 0, 0xff, 0xc9, 0x75, 0xf6, 0xc3 };
 
-static void block( int how )
-{
-    sigset_t set;
-    sigemptyset( &set );
-    sigaddset( &set, SIGUSR2 );
-    pthread_sigmask( how, &set, NULL );
-}
-
 static double now( void )
 {
     struct timespec t;
@@ -155,130 +141,103 @@ static double now( void )
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-static bool late;
+static double start_time;
+static void wait_until( double seconds ) { while (now() - start_time < seconds) usleep( 1000 ); }
 
-/* If late: "server calls" of 400 to 700 ms, longer than the library waits. The signal
- * then arrives while the library asks the other thread. In between the signal comes through,
- * because the library also uses it to find out where the thread is. */
-static void *run( void *page )
+/* What slow_code counts must be right, whether it ran from copies or not. While a page runs without copies, Rosetta
+ * takes its write permission away for moments: then only the execute permission can be checked. */
+static _Atomic long wrong_counts;
+static _Atomic long calls;
+
+static void *run( void *code )
 {
-    unsigned int seed = (uintptr_t)page >> 12;
+    unsigned int count = 0;
 
-    *(page == PAGE_A ? &thread_a : &thread_b) = pthread_self();
     use_signal_stack();
     while (!stop)
     {
-        double open_end = now() + rand_r( &seed ) % 100 / 1e3, end;
-
-        while (late && !stop && now() < open_end) ((void (*)(void))page)();
-        end = now() + 0.4 + rand_r( &seed ) % 300 / 1e3;
-
-        if (late) block( SIG_BLOCK );
-        do ((void (*)(void))page)(); while (!stop && now() < end);
-        if (late) block( SIG_UNBLOCK );
-    }
-    return NULL;
-}
-
-static int test_late( void )
-{
-    pthread_t a, b;
-    int bad = 0;
-
-    late = true;
-    *(int *)(PAGE_A + 1) = *(int *)(PAGE_B + 1) = 500;      /* short calls, to keep to the times in run() */
-    pthread_create( &a, NULL, run, PAGE_A );
-    pthread_create( &b, NULL, run, PAGE_B );
-    sleep( 12 );
-    stop = 1;
-    pthread_join( a, NULL );
-    pthread_join( b, NULL );
-    bad |= check( "pages taken by a thread they were not meant for", wrong_thread, !wrong_thread );
-    bad |= check( "times a page was taken", taken_a + taken_b, taken_a + taken_b > 0 );
-    return bad;
-}
-
-static bool use_lock;
-
-/* A second thread that is on page A about half of the time. */
-static void *run_sometimes( void *arg )
-{
-    use_signal_stack();
-    while (!stop)
-    {
-        double end = now() + 0.0005;
-        ((void (*)(void))(PAGE_A + 0x400))();
-        if (use_lock) pthread_mutex_lock( &lock );
-        while (now() < end) ;
-        if (use_lock) pthread_mutex_unlock( &lock );
+        ((void (*)(void))code)();
+        count += *(unsigned int *)((uint8_t *)code + 1);
+        if (*(unsigned int *)((uint8_t *)code + 0x10b) != count) wrong_counts++;
+        calls++;
     }
     return NULL;
 }
 
 static int test_shared( void )
 {
-    pthread_t a, b;
-    int i, bad = 0;
+    uint8_t *small = mmap( NULL, 0x4000, RWX, MAP_PRIVATE | MAP_ANON, -1, 0 );
+    pthread_t a, b, c;
+    long before;
+    int bad = 0;
 
     memcpy( PAGE_A + 0x400, slow_code, sizeof(slow_code) );
-    *(int *)(PAGE_A + 0x401) = 50;
+    *(int *)(PAGE_A + 1) = *(int *)(PAGE_A + 0x401) = *(int *)(PAGE_B + 1) = 50;
     pthread_create( &a, NULL, run, PAGE_A );
-    pthread_create( &b, NULL, run_sometimes, NULL );
-    for (i = 0; i < 80 && !taken_a; i++) usleep( 100000 );
-    sleep( 1 );
+    pthread_create( &b, NULL, run, PAGE_A + 0x400 );
+    pthread_create( &c, NULL, run, PAGE_B );
+    wait_until( 2 );
+    bad |= check( "protection while it is used", real_prot( PAGE_A ), real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
+    ops->protect( BASE, 0x8000, RWX );
+    bad |= check( "and after the program asked for it again", real_prot( PAGE_A ), real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
+    bad |= check( "protection of other memory", real_prot( small ), real_prot( small ) == RWX );
+    bad |= check( "calls so far", calls, calls > 1000 );
+    wait_until( 6 );
+    bad |= check( "protection when the time is over", real_prot( PAGE_A ), (real_prot( PAGE_A ) & real_prot( PAGE_B ) & PROT_EXEC) != 0 );
+    before = calls;
+    wait_until( 7 );
+    bad |= check( "calls after that", calls - before, calls > before );
     stop = 1;
     pthread_join( a, NULL );
     pthread_join( b, NULL );
-    bad |= check( "times the page was taken", taken_a, taken_a > 0 );
-    bad |= check( "pages taken by a thread they were not meant for", wrong_thread, !wrong_thread );
+    pthread_join( c, NULL );
+    bad |= check( "wrong counts", wrong_counts, !wrong_counts );
     return bad;
 }
 
-static _Atomic int signals;
-static void count_signal( int sig ) { signals++; }
-
-static int test_signals( void )
+static int test_quiet( void )
 {
-    struct sigaction action = { 0 };
-    pthread_t a;
-    int i;
+    int i, bad = 0;
 
-    action.sa_handler = count_signal;
-    action.sa_flags = SA_ONSTACK | SA_RESTART;
-    sigaction( SIGUSR1, &action, NULL );
-    pthread_create( &a, NULL, run, PAGE_A );
-    for (i = 0; i < 20000 && !taken_a; i++)
-    {
-        usleep( 500 );
-        if (thread_a) pthread_kill( thread_a, SIGUSR1 );
-    }
-    stop = 1;
-    pthread_join( a, NULL );
-    return check( "page taken in spite of signals", signals, taken_a > 0 && signals > 0 );
+    for (i = 0; i < 100; i++) ((void (*)(void))PAGE_A)();
+    bad |= check( "count", *(int *)(PAGE_A + 0x10b), *(int *)(PAGE_A + 0x10b) == 2000000 );
+    bad |= check( "protection while it is used", real_prot( PAGE_A ), real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
+    wait_until( 4 );
+    bad |= check( "protection after a while", real_prot( PAGE_A ), real_prot( PAGE_A ) == RWX );
+    return bad;
 }
 
-static int test_freed( void )
+static int test_freed( bool part )
 {
+    uint8_t *start = part ? PAGE_B : BASE;
+    const size_t size = part ? 0x1000 : 0x8000;
     pthread_t a;
-    int i, bad = 0, before;
+    int bad = 0, before;
 
+    *(int *)(PAGE_A + 1) = 50;
     pthread_create( &a, NULL, run, PAGE_A );
-    for (i = 0; i < 100 && real_prot( PAGE_A ) != (PROT_READ | PROT_WRITE); i++) usleep( 100000 );
-    sleep( 1 );     /* let the detector decide to keep it */
+    wait_until( 0.5 );
     bad |= check( "protection of the page in use", real_prot( PAGE_A ), real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
-    stop = 1;
-    pthread_join( a, NULL );
+    if (!part) { stop = 1; pthread_join( a, NULL ); }
+    ops->unmapped( start, size );
+    mmap( start, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 );
+    ops->mapped( start, size, PROT_READ | PROT_WRITE );
+    ops->protect( start, size, RWX );
     before = restored;
-    pthread_mutex_lock( &lock );
-    ops->unmapped( BASE, 0x8000 );
-    mmap( BASE, 0x8000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 );
-    ops->mapped( BASE, 0x8000, PROT_READ | PROT_WRITE );
-    ops->protect( BASE, 0x8000, RWX );
-    pthread_mutex_unlock( &lock );
-    bad |= check( "protection of new memory at the address", real_prot( PAGE_A ), real_prot( PAGE_A ) == RWX );
-    mprotect( BASE, 0x8000, PROT_READ );
-    sleep( 3 );     /* longer than an unused page is kept */
-    bad |= check( "later changes to the new memory", restored - before, restored == before && real_prot( PAGE_A ) == PROT_READ );
+    bad |= check( "protection of new memory at the address", real_prot( PAGE_B ), real_prot( PAGE_B ) == RWX );
+    bad |= check( "the rest can run again", real_prot( PAGE_A ), (real_prot( PAGE_A ) & PROT_EXEC) != 0 );
+    mprotect( start, size, PROT_READ );
+    wait_until( 6 );        /* until the time is over */
+    bad |= check( "later changes to the new memory", restored - before, restored == before && real_prot( PAGE_B ) == PROT_READ );
+    if (part)
+    {
+        long before_calls = calls;
+        wait_until( 7 );
+        bad |= check( "calls after that", calls - before_calls, calls > before_calls );
+        stop = 1;
+        pthread_join( a, NULL );
+    }
+    bad |= check( "wrong counts", wrong_counts, !wrong_counts );
     return bad;
 }
 
@@ -308,8 +267,7 @@ static int test_killed( void )
 
     memcpy( PAGE_A + 0x400, slow_code, sizeof(slow_code) );
     pthread_create( &a, NULL, run, PAGE_A );
-    for (i = 0; i < 100 && real_prot( PAGE_A ) != (PROT_READ | PROT_WRITE); i++) usleep( 100000 );
-    sleep( 1 );     /* let the detector decide to keep it */
+    wait_until( 0.5 );
     pthread_create( &b, NULL, die_on_page, NULL );
     pthread_join( b, &result );
     bad |= check( "thread ended while it was on the page", (long)result, !result && real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
@@ -332,7 +290,7 @@ int main( int argc, char **argv )
 
     setbuf( stdout, NULL );
     if (argc < 3 || !(library = dlopen( argv[1], RTLD_NOW ))) return 2;
-    mmap( BASE, 0x8000, RWX, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 );
+    mmap( BASE, 0x8000, strcmp( argv[2], "none" ) ? RWX : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 );
     memcpy( PAGE_A, slow_code, sizeof(slow_code) );
     memcpy( PAGE_B, slow_code, sizeof(slow_code) );
     use_signal_stack();
@@ -345,12 +303,14 @@ int main( int argc, char **argv )
     sigaction( SIGTRAP, &action, NULL );
     if (!strcmp( argv[2], "fixed" )) setenv( "CYDER_PAGE_INTERP_PAGE", "146A13000", 1 );
     start = (cyder_page_interp_start_func)dlsym( library, "cyder_page_interp_start" );
-    if (!start || !(ops = start( &host ))) return 2;
+    if (!start) return 2;
+    start_time = now();
+    ops = start( &host );
+    if (!strcmp( argv[2], "none" )) return check( "library not used", 0, !ops );
+    if (!ops) return 2;
     if (!strcmp( argv[2], "fixed" )) return test_fixed();
-    if (!strcmp( argv[2], "late" )) return test_late();
-    use_lock = !strcmp( argv[2], "locked" );
-    if (use_lock || !strcmp( argv[2], "shared" )) return test_shared();
-    if (!strcmp( argv[2], "signals" )) return test_signals();
+    if (!strcmp( argv[2], "shared" )) return test_shared();
+    if (!strcmp( argv[2], "quiet" )) return test_quiet();
     if (!strcmp( argv[2], "killed" )) return test_killed();
-    return test_freed();
+    return test_freed( !strcmp( argv[2], "part" ) );
 }

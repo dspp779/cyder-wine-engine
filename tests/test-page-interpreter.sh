@@ -2,7 +2,7 @@
 # cyder-ntdll-page-interpreter.patch and cyder-pageinterp.so: wiring, apply
 # order and round-trip on the CX26 sources, then the library itself: lengths of
 # instructions, random instructions and jumps against Rosetta, code that changes, and
-# how a page is taken and given back.
+# how the block is taken and given back.
 # The programs that need Wine are listed in docs/rosetta-page-interpreter/README.md.
 set -euo pipefail
 
@@ -81,12 +81,12 @@ for seed in 1 2 3; do
   "$TMP_DIR/flow" "$LIBRARY" "$seed" 200 >"$TMP_DIR/run-flow-$seed.log" & pids+=("$!")
   "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 100 signals >"$TMP_DIR/run-flow-signals-$seed.log" & pids+=("$!")
 done
-for how in fixed freed late shared locked signals killed; do
+for how in fixed shared quiet freed part killed none; do
   "$TMP_DIR/takeover" "$LIBRARY" "$how" >"$TMP_DIR/run-takeover-$how.log" 2>&1 & pids+=("$!")
 done
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 tail -n 99 "$TMP_DIR"/run-*.log
-[[ "$status" == 0 ]] || fail "copies and Rosetta disagree, or a page was not taken and given back properly"
+[[ "$status" == 0 ]] || fail "copies and Rosetta disagree, or the block was not taken and given back properly"
 
-echo "PASS page interpreter: wiring, round-trip, library, lengths, changing code, edges, taking pages, random instructions and random jumps"
+echo "PASS page interpreter: wiring, round-trip, library, lengths, changing code, edges, taking the block, random instructions and random jumps"
