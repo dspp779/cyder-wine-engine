@@ -12,8 +12,27 @@ each time, about 19,000 times slower than normal. Before it opens a window, Mabi
 protection sorts name lists with its working variables next to its code, on page
 `0x146A13000`. On Windows this takes no noticeable time.
 
-The page is in a section of the client that is both writable and executable: 2,650 pages, 10 MB. About 100 of them run
-during the start, and a few others are written to now and then as well.
+The page is in a section of the client that is both writable and executable: 2,650 pages, 10 MB. Of these, 2,643 change during
+the start, nearly all of them only once, and 188 run. Only 12 are written to after they ran and then run again, which is
+what makes Rosetta translate a page again:
+
+| Page | Written to, then run again |
+|---|---|
+| `146A13000` | More than 1,000 times in the first 0.6 s, where the count stopped |
+| `146AAE000` | 141 times in the whole start |
+| `146AAF000` | 16 times |
+| 9 others | 1 to 7 times each |
+
+So one page causes nearly all of the delay: an earlier version that ran only this page from copies was about as fast as this one.
+
+| Part of page `146A13000` | What was seen there |
+|---|---|
+| `483`-`5F6` | Variables: 128 bytes in this area changed |
+| `623`-`FFB` | Code: 675 bytes ran, in pieces of 5 bytes, the size of a jump. Not confirmed that they are jumps |
+
+The two do not overlap, so this code does not change itself. They are 45 bytes apart, and Rosetta keeps track of whole pages.
+Measured on 2027-01-03 without an account: the pages in two runs, the parts of the page in one. Changes were found by
+comparing the memory again and again, so short ones can be missing.
 
 ## What it does
 
