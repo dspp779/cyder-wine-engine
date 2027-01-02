@@ -122,16 +122,13 @@ CXCOMPATDB="$WINE_INSTALL/lib/wine/x86_64-unix/cxcompatdb.so"
   echo "Missing Cyder cxcompatdb at $CXCOMPATDB — run scripts/build-cyder-cxcompatdb.sh." >&2
   exit 1
 }
-# An ntdll with the page interpreter hook needs the library and its licenses.
+# An ntdll with the page interpreter hook needs the library.
 check_page_interpreter() {
-  local root="$1" file
+  local root="$1" file=lib/wine/x86_64-unix/cyder-pageinterp.so
   grep -aFq 'cyder-pageinterp.so' "$root/lib/wine/x86_64-unix/ntdll.so" 2>/dev/null || return 0
-  for file in lib/wine/x86_64-unix/cyder-pageinterp.so \
-      share/licenses/blink/LICENSE share/licenses/blink/THIRD-PARTY.txt; do
-    [[ -f "$root/$file" ]] && continue
-    echo "Missing cyder-pageinterp.so or its license files: $root/$file — run scripts/build-cyder-page-interpreter.sh." >&2
-    return 1
-  done
+  [[ -f "$root/$file" ]] && return 0
+  echo "Missing cyder-pageinterp.so: $root/$file — run scripts/build-cyder-page-interpreter.sh." >&2
+  return 1
 }
 check_page_interpreter "$WINE_INSTALL" || exit 1
 if [[ "$FORMAT" == "zst" ]]; then

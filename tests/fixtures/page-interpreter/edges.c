@@ -1,5 +1,5 @@
 /* What happens at the edges of the taken page: an instruction that starts on the page
- * before it, more threads than the interpreter has room for, and a thread that arrives while the page
+ * before it, more threads than the library has room for, and a thread that arrives while the page
  * is given back.  Usage: edges LIBRARY */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>

@@ -14,7 +14,7 @@ static DWORD WINAPI worker(void *x) {
 static void regions(const char *when) {
     MEMORY_BASIC_INFORMATION i;
     SIZE_T both = 0, code = 0, big = 0;
-    for (char *a = (char *)0x148000000; a < (char *)0x1a0000000 && VirtualQuery(a, &i, sizeof i);
+    for (char *a = (char *)0x146b00000; a < (char *)0x1a0000000 && VirtualQuery(a, &i, sizeof i);
          a = (char *)i.BaseAddress + i.RegionSize)
         if (i.State == MEM_COMMIT) {
             big += i.RegionSize;
@@ -51,7 +51,7 @@ int main(void) {
             looks++;
             if (c.Rip - (DWORD64)P < 4096)
                 on_page++;
-            else if (c.Rip - 0x148000000 < 0x58000000)
+            else if (c.Rip - 0x146b00000 < 0x59500000)
                 ours++;
             else
                 other++;

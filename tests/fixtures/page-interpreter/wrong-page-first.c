@@ -1,5 +1,5 @@
 /* Two pages, one after the other, keep Rosetta's exception thread busy. The first one is full of breakpoints, which
- * the interpreter cannot run; the second is the kind it is for. The detector has to refuse
+ * the library does not help; the second is the kind it is for. The detector has to refuse
  * the first and still take the second. Usage: wrong-page-first */
 #include <windows.h>
 #include <stdio.h>

@@ -1,17 +1,20 @@
 /*
- * The fast way to run a page that is not executable: copy the program's code from it, and from
+ * How a page runs that is not executable: copy the program's code from it, and from
  * the module around it, to an area of our own and let Rosetta run the copy. Included by page_interp.c.
  *
  * - Writes to the page drop no translation, because nothing runs there.
  * - One area per thread. Registers and return addresses on the stack are always the real ones.
- * - Every copied block first compares the original's bytes in memory with what was copied, and
- *   again after an instruction that may have written to the rest of the block.
+ * - The program's bytes are read once for each block. The copy is made from them, and before it runs it
+ *   compares them with what is in memory, and again after an instruction that may have written to
+ *   the rest of the block. A change by another thread at any moment is therefore seen.
  * - Only jumps, calls and returns are rewritten; no instruction is emulated. What cannot be
- *   copied runs at its real address, or in the interpreter if that is on the page.
- * - Memory is writable or executable, never both. Code that ran once is not written again: links
- *   that are found later go through data.
+ *   copied runs at its real address; if that is on the page, the page is given back.
+ * - Memory is writable or executable, never both. Code that ran once is not written again, except when the
+ *   area is full and all copies are dropped: links that are found later go through data.
  * - The program never sees an address in a copy: see cp_map_back().
  */
+#include "insn.h"
+
 #define CP_CODE    0x1000000ul      /* code */
 #define CP_TABLE   0x10000u         /* entries of the jump table, plus a few for probing */
 #define CP_PROBES  4
@@ -37,16 +40,14 @@ struct copies
     struct cp_map *map;
     u32 link_count, pc_count, map_count;
     u8 *code, *next, *lookup, *opened;
-    struct Machine *m;
     _Atomic(void *) teb;
     bool full;
 };
 
 static struct copies *_Atomic all_copies[MAX_THREADS];
-static _Atomic bool use_copies;     /* for threads that come to the page; else the interpreter */
 static u32 cp_used;     /* most code bytes in one area */
-static _Atomic bool copies_exist;   /* areas in use, or reserved */
-static _Atomic long cp_misses, cp_blocks;
+static _Atomic bool copies_exist;   /* areas in use */
+static _Atomic long cp_misses, cp_blocks, cp_resets;
 
 static _Atomic bool cp_drain;       /* the copies must not run: threads go back to the real addresses */
 static _Atomic int cp_writing;      /* threads that make copies */
@@ -137,44 +138,55 @@ static void build_lookup( struct copies *s )
     jmp_mem( s, &s->val );
 }
 
-/* Areas from Wine, near the program: taken once at the start, on a thread of Wine's */
-#define CP_AREAS 2
+#define CP_MAPS  (CP_MAP * sizeof(struct cp_map) + CP_PCS * sizeof(struct cp_pc))
 #define CP_DATA  ((sizeof(struct copies) + PAGE - 1) & ~(PAGE - 1))
-static _Atomic uintptr_t cp_areas[CP_AREAS];
 
-static uintptr_t cp_taken[CP_AREAS];      /* to free them */
+/* Memory comes from Wine, so that the program's own calls know of it. Without Wine (tests) from the system. */
+static int (*cp_nt_alloc)( void *, void **, unsigned long, size_t *, unsigned int, unsigned int );
+static int (*cp_nt_protect)( void *, void **, size_t *, unsigned int, unsigned int * );
 static int (*cp_nt_free)( void *, void **, size_t *, unsigned int );
+static void *const cp_process = (void *)~(uintptr_t)0;      /* this one */
 
-static void cp_reserve( void )
+static void cp_find_wine( void )
 {
-    int (*alloc)( void *, void **, unsigned long, size_t *, unsigned int, unsigned int ) = NULL;
-    int (*protect)( void *, void **, size_t *, unsigned int, unsigned int * ) = NULL;
-    void *const process = (void *)~(uintptr_t)0;
     Dl_info info;
     void *handle;
-    uintptr_t near = 0x150000000;
-    int i;
 
-    if (dladdr( (void *)host.restore, &info ) && (handle = dlopen( info.dli_fname, RTLD_NOLOAD | RTLD_NOW )))
+    if (!dladdr( (void *)host.restore, &info ) || !(handle = dlopen( info.dli_fname, RTLD_NOLOAD | RTLD_NOW ))) return;
+    cp_nt_alloc = dlsym( handle, "NtAllocateVirtualMemory" );
+    cp_nt_protect = dlsym( handle, "NtProtectVirtualMemory" );
+    cp_nt_free = dlsym( handle, "NtFreeVirtualMemory" );
+    if (!cp_nt_protect || !cp_nt_free) cp_nt_alloc = NULL;
+}
+
+/* An area at this address, or NULL if something is there. On a thread of Wine's that came from the
+ * program's code: it holds no lock. */
+static struct copies *cp_alloc_at( uintptr_t at )
+{
+    void *addr = (void *)at, *code = (u8 *)at + CP_DATA;
+    size_t size = CP_DATA + CP_CODE, code_size = CP_CODE;
+    unsigned int old;
+
+    if (!cp_nt_alloc)
     {
-        alloc = dlsym( handle, "NtAllocateVirtualMemory" );
-        protect = dlsym( handle, "NtProtectVirtualMemory" );
-        cp_nt_free = dlsym( handle, "NtFreeVirtualMemory" );
+        addr = mmap( addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (addr == MAP_FAILED) return NULL;
+        if (addr == (void *)at) return addr;
+        munmap( addr, size );
+        return NULL;
     }
-    for (i = 0; alloc && protect && cp_nt_free && i < CP_AREAS; i++)
-        for (; near < 0x1a0000000; near += 0x1000000)
-        {
-            void *addr = (void *)near, *code;
-            size_t size = CP_DATA + CP_CODE, code_size = CP_CODE;
-            unsigned int old;
-            if (alloc( process, &addr, 0, &size, 0x3000, 0x04 )) continue;
-            code = (u8 *)addr + CP_DATA;
-            protect( process, &code, &code_size, 0x20, &old );     /* Windows sees what it is: code */
-            cp_areas[i] = cp_taken[i] = (uintptr_t)addr;
-            near += (size + 0xffffff) & ~0xfffffful;
-            break;
-        }
-    copies_exist = true;
+    if (cp_nt_alloc( cp_process, &addr, 0, &size, 0x3000, 0x04 )) return NULL;
+    cp_nt_protect( cp_process, &code, &code_size, 0x20, &old );     /* Windows sees what it is: code */
+    return addr;
+}
+
+static void cp_free_at( struct copies *s )
+{
+    void *addr = s;
+    size_t size = 0;
+
+    if (!cp_nt_alloc) munmap( s, CP_DATA + CP_CODE );
+    else if (cp_nt_free( cp_process, &addr, &size, 0x8000 )) say( "copies: %lx not freed\n", (long)s );
 }
 
 /* Signals that Wine or the program look at: never with an address inside a copy. The thread then
@@ -184,16 +196,22 @@ static struct sigaction cp_old[4];
 static _Atomic int cp_hooked;
 static void cp_map_back( struct copies *s, ucontext_t *context );
 
-/* After the memory was freed only the map is left, for a thread that was stopped in a copy */
-static bool cp_is_ours( const struct copies *s, u64 ip ) { return s->lookup || !(host.page_prot( (void *)ip ) & PROT_EXEC); }
+/* After the memory was freed only the map is left, for a thread that was stopped in a copy. If there is
+ * memory again at that address, it belongs to the program. */
+static bool cp_is_ours( const struct copies *s, u64 ip ) { return s->lookup || !host.page_prot( (void *)ip ); }
 
 static void cp_signal( int sig, siginfo_t *info, void *context )
 {
     const u64 ip = ((ucontext_t *)context)->uc_mcontext->__ss.__rip;
     int i;
 
+    inside++;       /* before reading all_copies: see cp_free(). Not for the handler below, which may wait for long */
     for (i = 0; i < MAX_THREADS; i++)
-        if (in_copies( all_copies[i], ip ) && cp_is_ours( all_copies[i], ip )) { cp_map_back( all_copies[i], context ); break; }
+    {
+        struct copies *s = all_copies[i];
+        if (in_copies( s, ip ) && cp_is_ours( s, ip )) { cp_map_back( s, context ); break; }
+    }
+    inside--;
     for (i = 0; i < 4; i++)
         if (cp_signals[i] == sig && cp_old[i].sa_handler != SIG_DFL && cp_old[i].sa_handler != SIG_IGN)
             cp_old[i].sa_sigaction( sig, info, context );
@@ -221,44 +239,58 @@ static bool cp_in_reach( const void *area, u64 start, u64 end )
     return (u64)area + 0x70000000 > end && (u64)area + CP_DATA + CP_CODE < start + 0x70000000;
 }
 
-static struct copies *get_copies( struct thread *t, void *teb )
+/* Start with an empty area: a new one, or one that is full. Only its own thread does that, in the fault
+ * handler: so no thread is in the copies, and nothing else points to them. */
+static bool cp_reset( struct copies *s )
 {
-    struct copies *s = find_copies( teb );
-    uintptr_t near;
-    size_t size = (sizeof(*s) + PAGE - 1) & ~(PAGE - 1);
     int i;
 
-    if (s) return cp_in_reach( s, image_start, image_end ) ? s : NULL;
-    for (i = 0; i < CP_AREAS && !s; i++)
-        if (cp_areas[i] && cp_in_reach( (void *)cp_areas[i], image_start, image_end )) s = (struct copies *)atomic_exchange( &cp_areas[i], 0 );
-    if (!s && cp_taken[0]) return NULL;     /* with Wine, only memory that it knows of */
-    for (near = (image_end + 0x1000000) & ~0xffffful; !s && near < image_start + 0x60000000; near += 0x1000000)
-    {
-        void *p = mmap( (void *)near, size + CP_CODE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
-        if (p == MAP_FAILED) { return NULL; }
-        if (cp_in_reach( p, image_start, image_end )) { s = p; break; }
-        munmap( p, size + CP_CODE );
-    }
-    if (!s) { return NULL; }
-    s->code = (u8 *)s + size;
-    s->next = s->code;
-    if (mprotect( s->code, CP_CODE, PROT_READ | PROT_WRITE )) { return NULL; }
-    cp_hook_signals();
-    s->map = mmap( NULL, CP_MAP * sizeof(*s->map) + CP_PCS * sizeof(*s->pcs), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
-    if (s->map == MAP_FAILED) { return NULL; }
-    s->pcs = (struct cp_pc *)(s->map + CP_MAP);
-    s->m = &t->m;
-    s->teb = teb;
-    s->link_count = 1;      /* 0 is: no link */
+    if (mprotect( s->code, CP_CODE, PROT_READ | PROT_WRITE )) return false;
+    memset( s->pcs, 0, CP_PCS * sizeof(*s->pcs) );
+    memset( s->links, 0, sizeof(s->links) );
     for (i = 0; i < (int)(CP_TABLE + CP_PROBES); i++) s->keys[i] = 1;     /* no address the program uses */
+    s->pc_count = s->map_count = 0;
+    s->link_count = 1;      /* 0 is: no link */
+    s->full = false;
+    s->next = s->code;
     cp_open( s );
     build_lookup( s );
     cp_close( s );
-    for (i = 0; i < MAX_THREADS; i++)
+    return true;
+}
+
+/* The area of this thread, or a new one as close after the program as possible, or before it */
+static struct copies *get_copies( void *teb )
+{
+    const uintptr_t step = 0x1000000;
+    struct copies *s = find_copies( teb );
+    uintptr_t at;
+    int i;
+
+    if (s) return cp_in_reach( s, image_start, image_end ) ? s : NULL;
+    for (i = 0; i < MAX_THREADS && all_copies[i]; i++) ;
+    if (i == MAX_THREADS) return NULL;
+    for (at = (image_end + step) & ~(step - 1); !s && cp_in_reach( (void *)at, image_start, image_end ); at += step) s = cp_alloc_at( at );
+    for (at = image_start & ~(step - 1); !s && at > 2 * step && cp_in_reach( (void *)(at - 2 * step), image_start, image_end ); at -= step)
+        s = cp_alloc_at( at - 2 * step );
+    if (!s) return NULL;
+    copies_exist = true;
+    cp_hook_signals();
+    s->code = (u8 *)s + CP_DATA;
+    s->map = mmap( NULL, CP_MAPS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+    if (s->map != MAP_FAILED)
     {
-        struct copies *expected = NULL;
-        if (atomic_compare_exchange_strong( &all_copies[i], &expected, s )) return s;
+        s->pcs = (struct cp_pc *)(s->map + CP_MAP);
+        s->teb = teb;
+        if (cp_reset( s ))
+            for (i = 0; i < MAX_THREADS; i++)
+            {
+                struct copies *expected = NULL;
+                if (atomic_compare_exchange_strong( &all_copies[i], &expected, s )) return s;
+            }
+        munmap( s->map, CP_MAPS );
     }
+    cp_free_at( s );
     return NULL;
 }
 
@@ -288,68 +320,34 @@ static void table_insert( struct copies *s, u64 pc, u64 to )
 }
 
 /* ---- reading the program ---- */
-struct insn { u8 b[16]; int len, op, modrm, rex, disp; bool riprel, pfx67; };
 
-static bool cp_has_modrm( int op );
-
-static bool cp_decode( struct copies *s, u64 pc, struct insn *in )
+/* Copy the code from pc on to `to`: as much of `size` as may be run. The program can free it at any time. */
+static int cp_read( u64 pc, u8 *to, int size )
 {
-    sigjmp_buf outer;
-    int i = 0;
+    const int first = PAGE - pc % PAGE;
+    mach_vm_size_t got = 0;
 
-    if (!(host.page_prot( (void *)pc ) & PROT_EXEC) || !(host.page_prot( (void *)(pc + 15) ) & PROT_READ)) return false;
-    memset( in, 0, sizeof(*in) );
-    memcpy( outer, s->m->onhalt, sizeof(outer) );
-    if (sigsetjmp( s->m->onhalt, 0 ))       /* not an instruction: data after a call, for example */
-    {
-        memcpy( s->m->onhalt, outer, sizeof(outer) );
-        return false;
-    }
-    LoadInstruction( s->m, pc );
-    memcpy( s->m->onhalt, outer, sizeof(outer) );
-    in->len = Oplength( s->m->xedd->op.rde );
-    memcpy( in->b, (void *)pc, 16 );
-    for (;; i++)
-    {
-        u8 b = in->b[i];
-        if (b == 0x67) in->pfx67 = true;
-        else if (b != 0x66 && b != 0xf2 && b != 0xf3 && b != 0xf0 && b != 0x2e && b != 0x36 && b != 0x3e && b != 0x26 && b != 0x64 && b != 0x65) break;
-        if (i == 14) return false;
-    }
-    in->rex = -1;
-    if ((in->b[i] & 0xf0) == 0x40) in->rex = i++;
-    in->op = in->b[i++];
-    if (in->op == 0xc4 || in->op == 0xc5 || in->op == 0x62) return false;    /* AVX: length not checked */
-    if (in->op == 0x0f)
-    {
-        in->op = 0x100 | in->b[i++];
-        if (in->op == 0x138 || in->op == 0x13a) in->op = in->op << 8 | in->b[i++];
-    }
-    in->modrm = i;
-    in->disp = i + 1;
-    in->riprel = (in->b[i] & 0xc7) == 5;
-    if (in->riprel && in->pfx67) return false;
-    if (in->riprel && in->disp + 4 <= in->len)      /* an operand that the copy cannot reach */
-    {
-        i32 d;
-        u64 to;
-        memcpy( &d, in->b + in->disp, 4 );
-        to = pc + in->len + d;
-        if (!cp_in_reach( s, to, to )) return false;
-    }
-    /* data after a call, decoded: no operand where there has to be one */
-    if (in->riprel && cp_has_modrm( in->op ) && in->disp + 4 > in->len) return false;
-    return in->len > 0 && in->len <= 15;
+    if (!(host.page_prot( (void *)pc ) & PROT_EXEC)) return 0;
+    if (size > first && !(host.page_prot( (void *)(pc + first) ) & PROT_EXEC)) size = first;
+    if (mach_vm_read_overwrite( mach_task_self(), pc, size, (mach_vm_address_t)to, &got )) return 0;
+    return got;
 }
 
-static bool cp_has_modrm( int op )
+static i32 cp_i32( const u8 *b ) { i32 v; memcpy( &v, b, 4 ); return v; }
+
+/* an operand relative to the instruction that the copy cannot reach? */
+static bool cp_is_far( const struct copies *s, const struct insn *in, u64 after )
 {
-    if (op < 0x40) return (op & 7) < 4;
-    if (op < 0x100) return op == 0x63 || op == 0x69 || op == 0x6b || (op >= 0x80 && op <= 0x8f) || op == 0xc0 || op == 0xc1 ||
-                           op == 0xc6 || op == 0xc7 || (op >= 0xd0 && op <= 0xd3) || (op >= 0xd8 && op <= 0xdf) ||
-                           op == 0xf6 || op == 0xf7 || op == 0xfe || op == 0xff;
-    return !(op >= 0x180 && op <= 0x18f) && !(op >= 0x1c8 && op <= 0x1cf) && op != 0x1a2 && op != 0x131 && op != 0x1a0 &&
-           op != 0x1a1 && op != 0x1a8 && op != 0x1a9 && op != 0x177 && op != 0x10b && op != 0x105;
+    u64 to = after + cp_i32( in->b + in->disp );
+    return in->riprel && !cp_in_reach( s, to, to );
+}
+
+/* lea reg64,[rip+n] only needs the address: it can be copied at any distance */
+static bool cp_is_lea( const struct insn *in ) { return in->op == 0x8d && in->rex >= 0 && (in->b[in->rex] & 8); }
+
+static bool cp_decode( const struct copies *s, u64 pc, const u8 *bytes, int have, struct insn *in )
+{
+    return insn_decode( bytes, have, in ) && (!cp_is_far( s, in, pc + in->len ) || cp_is_lea( in ));
 }
 
 /* must the real processor see the real address here? */
@@ -370,7 +368,8 @@ static bool cp_may_write( const struct insn *in, u64 after, u64 from, u64 to )
     int op = in->op, rm = in->b[in->modrm], reg = rm >> 3 & 7;
 
     if (op == 0xa2 || op == 0xa3 || op == 0xa4 || op == 0xa5 || op == 0xaa || op == 0xab || op == 0xc8) return true;
-    if (!cp_has_modrm( op ) || rm >> 6 == 3 || op == 0x8d) return false;
+    if (op == 0x1f7) return true;       /* maskmovq, maskmovdqu: to [rdi] */
+    if (!insn_has_modrm( op ) || rm >> 6 == 3 || op == 0x8d) return false;
     if (op < 0x40 && ((op & 7) >= 2 || op >> 3 == 7)) return false;         /* to a register, or cmp */
     if ((op == 0x80 || op == 0x81 || op == 0x83) && reg == 7) return false;
     if (op == 0x63 || op == 0x69 || op == 0x6b || op == 0x84 || op == 0x85 || op == 0x8a || op == 0x8b) return false;
@@ -382,9 +381,8 @@ static bool cp_may_write( const struct insn *in, u64 after, u64 from, u64 to )
         (in->rex < 0 || !(in->b[in->rex] & 3))) return false;       /* [rsp+n]: the stack; with REX.B or X it is r12 */
     if (in->riprel)
     {
-        i32 d;
-        memcpy( &d, in->b + in->disp, 4 );
-        return after + d + 64 > from && after + d < to;
+        u64 operand = after + cp_i32( in->b + in->disp );
+        return operand + 64 > from && operand < to;
     }
     return true;
 }
@@ -458,17 +456,20 @@ static void cp_set_tgt( struct copies *s, u64 pc )
 static bool cp_block( struct copies *s, struct cp_work *w, u64 pc )
 {
     struct insn in[CP_BLOCK];
+    u8 bytes[CP_BLOCK * 15];        /* the program's code, read once: see the top of this file */
     struct cp_pc *p = get_pc( s, pc );
     u64 at = pc, newer;
-    int n = 0, i;
+    int n = 0, i, have;
     bool open = true, cut = false;
     u8 *stale, *code;
 
     if (!p || s->full) return false;
+    if (s->link_count == CP_LINKS) { s->full = true; return false; }
+    have = cp_read( pc, bytes, sizeof(bytes) );
     while (n < CP_BLOCK && open && !cut)
     {
         int op;
-        if (!cp_decode( s, at, &in[n] ) || cp_is_system( &in[n] )) break;
+        if (!cp_decode( s, at, bytes + (at - pc), have - (int)(at - pc), &in[n] ) || cp_is_system( &in[n] )) break;
         op = in[n].op;
         at += in[n].len;
         if ((op >= 0x70 && op <= 0x7f) || (op >= 0x180 && op <= 0x18f) || (op >= 0xe0 && op <= 0xe3) || op == 0xe8 || op == 0xe9 ||
@@ -490,7 +491,7 @@ static bool cp_block( struct copies *s, struct cp_work *w, u64 pc )
 
     code = s->next;
     mark( s, pc, CP_CLEAN );
-    cp_check( s, pc, (const u8 *)pc, at - pc, stale );
+    cp_check( s, pc, bytes, at - pc, stale );
     for (i = 0, at = pc; i < n; i++)
     {
         struct insn *x = &in[i];
@@ -551,7 +552,12 @@ static bool cp_block( struct copies *s, struct cp_work *w, u64 pc )
             mark( s, at, CP_CLEAN );
             ebytes( s, x->b, x->len );
         }
-        else if (x->riprel && cp_has_modrm( op ))
+        else if (cp_is_far( s, x, after ))      /* lea: mov reg,address */
+        {
+            u64 value = after + cp_i32( x->b + x->disp );
+            e8( s, 0x48 | (x->b[x->rex] >> 2 & 1) ); e8( s, 0xb8 | reg ); ebytes( s, &value, 8 );
+        }
+        else if (x->riprel)
         {
             i32 d; memcpy( &d, x->b + x->disp, 4 );
             ebytes( s, x->b, x->disp );
@@ -665,22 +671,27 @@ static bool cp_continue2( struct copies *s, ucontext_t *context, u64 pc, uintptr
     _STRUCT_X86_THREAD_STATE64 *r = &context->uc_mcontext->__ss;
     struct cp_pc *p;
     u8 *code = NULL;
+    bool was_full = false;
 
-    if (taken_page != page || !page || s->full) { r->__rip = pc; return pc - page >= PAGE || taken_page != page; }
+    if (taken_page != page || !page) { r->__rip = pc; return pc - page >= PAGE || taken_page != page; }
     if (pc - image_start >= image_end - image_start)
     {
         table_insert( s, pc, pc );      /* code of another module runs where it is */
         r->__rip = pc;
         return true;
     }
-    if (!sigsetjmp( s->m->onhalt, 0 ))
+    for (;;)
     {
-        s->m->canhalt = true;
         p = get_pc( s, pc );
         if (p && p->code && (!link || p->newer != link)) code = p->code;
         else if (p) { p->code = NULL; code = cp_translate( s, pc ); }
+        if (!s->full || was_full) break;
+        was_full = true;
+        if (!cp_reset( s )) break;
+        cp_resets++;
+        link = 0;       /* it was in the code that is gone */
+        code = NULL;
     }
-    s->m->canhalt = false;
     if (!code)
     {
         r->__rip = pc;
@@ -722,15 +733,18 @@ static int cp_fault( struct copies *s, ucontext_t *context, siginfo_t *info, uin
     return 0;
 }
 
-/* The thread jumped to the page. */
-static int cp_enter( ucontext_t *context, siginfo_t *info, void *teb, uintptr_t page )
+/* The thread jumped to the page, or to an instruction that reaches into it. Returns why that cannot run as a copy, or NULL. */
+static const char *cp_enter( ucontext_t *context, void *teb, uintptr_t page )
 {
-    struct thread *t = get_thread( teb );
-    struct copies *s = t ? get_copies( t, teb ) : NULL;
+    const u64 pc = context->uc_mcontext->__ss.__rip;
+    struct copies *s = get_copies( teb );
 
-    if (!s || !cp_continue( s, context, context->uc_mcontext->__ss.__rip, page, 0 )) return interpret( context, info, teb, page );
     visits++;
-    return 1;
+    if (!s) return "no memory for copies near the program";
+    if (!cp_continue( s, context, pc, page, 0 )) return "instruction that cannot be copied";
+    /* before the page, and not as a copy: it would fault again for ever */
+    if (context->uc_mcontext->__ss.__rip == pc && pc - page >= PAGE && taken_page == page && !cp_drain) return "instruction across the start of the page";
+    return NULL;
 }
 
 static void cp_protect( int prot )
@@ -740,34 +754,62 @@ static void cp_protect( int prot )
         if (all_copies[i]) mprotect( all_copies[i]->code, (all_copies[i]->next - all_copies[i]->code + PAGE - 1) & ~(PAGE - 1), prot );
 }
 
-/* Move all threads out of the copies. True if there was none (watcher thread).
+/* Wait until no thread is there. False if that takes too long: then one was killed there, and will never leave. */
+static bool cp_wait( _Atomic int *count )
+{
+    const double end = now() + WAIT_SECONDS;
+
+    while (*count)
+    {
+        if (now() > end) return false;
+        usleep( 100 );
+    }
+    return true;
+}
+
+/* Move all threads out of the copies (watcher thread). Call cp_go_on() after it if they have to run again:
+ * until then a thread that comes to the page faults over and over.
  * Never asks for a thread's registers: Rosetta can crash when a signal comes at that moment. */
-static bool cp_stop( void )
+enum cp_state { CP_EMPTY, CP_BUSY, CP_STUCK };      /* no thread was in there; one was; cannot be found out */
+static bool cp_stopped;
+
+static enum cp_state cp_stop( void )
 {
     const long before = cp_drained;
 
     cp_drain = true;
-    while (cp_writing) usleep( 100 );
+    if (!cp_wait( &cp_writing )) return CP_STUCK;
+    cp_stopped = true;
     cp_protect( PROT_READ );
     usleep( 50000 );
-    return cp_drained == before;
+    return cp_drained == before ? CP_EMPTY : CP_BUSY;
 }
 
 static void cp_go_on( void )
 {
-    cp_protect( PROT_READ | PROT_EXEC );
+    if (cp_stopped) cp_protect( PROT_READ | PROT_EXEC );
+    cp_stopped = false;
     cp_drain = false;
 }
 
-/* Give the memory back, after cp_stop() (watcher thread). From now on pages are interpreted. */
+/* Give the memory back. No page is taken any more (watcher thread, at its end). If a thread was killed
+ * in our handler, nothing shows when the last one has left: then the memory stays. */
 static void cp_free( void )
 {
-    static struct copies *own[MAX_THREADS];
-    int i, k;
+    static struct copies *areas[MAX_THREADS], *rests[MAX_THREADS];
+    enum cp_state state;
+    int i;
 
-    say( "copies: %ld blocks, %u KB of code, %ld misses\n", cp_blocks, cp_used / 1024, cp_misses );
-    use_copies = false;
+    if (!copies_exist) return;
+    say( "copies: %ld blocks, %u KB of code, %ld misses, full %ld times\n", cp_blocks, cp_used / 1024, cp_misses, cp_resets );
+    while ((state = cp_stop()) == CP_BUSY) { cp_go_on(); usleep( 100000 ); }    /* after a give-up */
     usleep( 1000000 );
+    if (state == CP_STUCK || !cp_wait( &inside ))
+    {
+        cp_go_on();
+        say( "copies: kept, a thread was lost in the fault handler\n" );
+        return;
+    }
     for (i = 0; i < MAX_THREADS; i++)
     {
         struct copies *s = all_copies[i], *rest;
@@ -780,19 +822,22 @@ static void cp_free( void )
         rest->map_count = s->map_count;
         rest->code = s->code;
         rest->teb = s->teb;
+        rests[i] = rest;
+        areas[i] = s;
         all_copies[i] = rest;
-        for (k = 0; k < CP_AREAS && cp_taken[k] != (uintptr_t)s; k++) ;
-        if (k == CP_AREAS) own[i] = s;      /* not from Wine */
     }
-    while (inside) usleep( 1000 );
-    for (i = 0; i < MAX_THREADS; i++) if (own[i]) munmap( own[i], CP_DATA + CP_CODE );
-    for (i = 0; i < CP_AREAS; i++)
-    {
-        void *addr = (void *)cp_taken[i];
-        size_t size = 0;
-        cp_areas[i] = 0;
-        if (addr && cp_nt_free( (void *)~(uintptr_t)0, &addr, &size, 0x8000 )) say( "copies: %lx not freed\n", cp_taken[i] );
-        cp_taken[i] = 0;
-    }
+    if (!cp_wait( &inside )) return;
+    for (i = 0; i < MAX_THREADS; i++) if (areas[i]) cp_free_at( areas[i] );
     copies_exist = false;
+
+    /* The maps too, once a thread that was stopped in a copy has surely gone on. Something else can be at these addresses later. */
+    sleep( 10 );
+    for (i = 0; i < MAX_THREADS; i++) all_copies[i] = NULL;
+    if (!cp_wait( &inside )) return;
+    for (i = 0; i < MAX_THREADS; i++)
+    {
+        if (!rests[i]) continue;
+        munmap( rests[i]->map, CP_MAPS );
+        munmap( rests[i], CP_DATA );
+    }
 }

@@ -1,15 +1,15 @@
 /*
- * Runs the program from copies of its code, or in an interpreter, while it is on
- * a page that Rosetta would otherwise translate again and again.
+ * Runs the program from copies of its code while it is on a page that Rosetta
+ * would otherwise translate again and again.
  *
  * Rosetta drops the translation of a 4 KB page when the program writes to it.
  * A program that keeps variables next to running code on one page therefore
  * runs about 19,000 times slower (docs/rosetta-page-interpreter/README.md).
  * We take the execute permission away from that page on the Mac side only, so
  * Rosetta has nothing to drop.  The program's first jump into the page raises
- * a fault, and the fault handler sends it to a copy of the code (page_copies.h)
- * or interprets it on the live memory with Blink's x86-64 core.  Windows still reports the page as executable and
- * no byte of the program changes.
+ * a fault, and the fault handler sends it to a copy of the code (page_copies.h).
+ * Windows still reports the page as executable and no byte of the program
+ * changes.  Code that cannot be copied gets the page back: slow, but right.
  *
  * Most of this file runs inside a signal handler: no malloc, no stdio.
  */
@@ -21,7 +21,6 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <sched.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -35,38 +34,29 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "blink/endian.h"
-#include "blink/flags.h"
-#include "blink/machine.h"
-#include "blink/rde.h"
-#include "blink/x86.h"
-
 #include "page_interp.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t i8;
+typedef int32_t i32;
+typedef int64_t i64;
 
 #define PAGE        4096ul
 #define MAX_THREADS 32
 #define MAX_PAGES   32
 
-/* The interpreter keeps going until this many instructions in a row ran off
- * the page, so that short calls out of it do not cost a fault each. */
-#define STAY_OFF_PAGE   1500
-/* It leaves after this many in any case (about 40 ms), because signals such as
- * the one behind GetThreadContext wait until then. */
-#define STAY_TOTAL      4000000
-
 #define SERVER_BUSY     0.12    /* share of a core Rosetta's exception thread must use */
-#define SERVER_QUIET    0.10    /* and what it must drop to for the page to be kept */
+#define SERVER_QUIET    0.10    /* and what it must drop to for the page to be kept, */
+#define VISIT_COST      12e-6   /* not counting the seconds it needs for each fault of ours: 5 to 12 us measured */
 #define GIVE_BACK_TICKS 20      /* checks of 0.1 s without a visit */
 #define MAX_TRIES       3       /* for a page that did not calm Rosetta: something else may have kept it busy */
-#define WATCH_SECONDS   60.0    /* the detector ends this long after giving a page back */
+#define WATCH_SECONDS   60.0    /* the detector ends this long after a page was given back that we could not run */
 #define WATCH_UNUSED    600.0   /* or this long after the start if it never took one */
-
-typedef void (*op_func)(P);
-
-void LoadInstruction( struct Machine *, u64 );
+#define WAIT_SECONDS    2.0     /* for a thread in our fault handler. It takes microseconds, unless the thread was killed there */
 
 static struct cyder_page_interp_host host;
-static struct System blink_system;
 static int log_fd = -1;
 
 static _Atomic uintptr_t taken_page;    /* the page without execute permission, or 0 */
@@ -74,7 +64,8 @@ static _Atomic uintptr_t released_page; /* the last page that was given back */
 static _Atomic uintptr_t unusable_page; /* the last page we could not run */
 static _Atomic long visits;
 static uintptr_t signal_entry;          /* where the system starts a signal handler */
-static _Atomic int inside;              /* threads in handle_fault() */
+static _Atomic int inside;              /* threads in handle_fault(), or looking at the copies in cp_signal() */
+static _Atomic int retries;             /* of threads that came to a page while it was given back */
 static _Atomic uintptr_t image_start, image_end; /* the module around the page: known to be the program's code */
 
 static void say( const char *format, ... )
@@ -99,217 +90,7 @@ static double now( void )
 }
 
 
-/***********************************************************************
- *           Per-thread state
- */
-
-/* A decoded instruction, found by address and compared with the bytes in
- * memory on every use, so self-modifying code stays right. */
-struct decoded
-{
-    u64 pc, bytes[2], mask[2], rde, uimm0;
-    i64 disp;
-    op_func func;
-    u8 len;
-    enum { PLAIN, USES_XMM, UNSUPPORTED } kind;
-};
-
-#define DECODED_COUNT 65536
-
-struct thread
-{
-    _Atomic(void *) teb;
-    struct decoded *decoded;
-    struct Machine m;
-
-    /* registers before the current instruction, to undo it when it faults */
-    u8 saved_regs[128], saved_xmm[256];
-    u64 saved_ip;
-    u32 saved_flags;
-    bool xmm_saved;
-
-    /* a fault raised by the program inside an interpreted instruction */
-    volatile bool interpreting;
-    void *landing_buf[5];
-    siginfo_t fault_info;
-    int fault_trap, fault_err;
-
-    u64 last_code_page;     /* last page found to be the program's code */
-    long instructions;
-};
-
-static struct thread *threads;
-
-static struct thread *get_thread( void *teb )
-{
-    int i;
-
-    for (i = 0; i < MAX_THREADS; i++)
-    {
-        struct thread *t = &threads[i];
-        void *expected = NULL;
-
-        if (t->teb != teb && !atomic_compare_exchange_strong( &t->teb, &expected, teb )) continue;
-        if (!t->decoded)
-        {
-            void *ptr = mmap( NULL, DECODED_COUNT * sizeof(struct decoded), PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANON, -1, 0 );
-            if (ptr == MAP_FAILED) return NULL;
-            t->decoded = ptr;
-            t->m.system = &blink_system;
-            t->m.mode = XED_MACHINE_MODE_LONG;
-        }
-        return t;
-    }
-    return NULL;
-}
-
-/* Give back the memory of all threads once no thread can be using it. New ones
- * come in only while a page is taken. */
-static bool free_threads( void )
-{
-    int i;
-
-    if (taken_page || inside) return false;
-    for (i = 0; i < MAX_THREADS; i++)
-    {
-        if (threads[i].decoded) munmap( threads[i].decoded, DECODED_COUNT * sizeof(struct decoded) );
-        threads[i].decoded = NULL;
-        threads[i].teb = NULL;
-    }
-    return true;
-}
-
-
-/***********************************************************************
- *           Interpreter
- */
-
-#define FOR_EACH_REG(X) \
-    X(ax,rax) X(cx,rcx) X(dx,rdx) X(bx,rbx) X(sp,rsp) X(bp,rbp) X(si,rsi) X(di,rdi) \
-    X(r8,r8) X(r9,r9) X(r10,r10) X(r11,r11) X(r12,r12) X(r13,r13) X(r14,r14) X(r15,r15)
-
-/* CF PF AF ZF SF DF OF and ID. A thread with TF set is never interpreted. */
-#define FLAGS_MASK 0x200cd5ull
 #define FLAG_TF    0x100
-
-static void load_context( struct Machine *m, const ucontext_t *context, void *teb )
-{
-    const _STRUCT_X86_THREAD_STATE64 *regs = &context->uc_mcontext->__ss;
-
-#define X(a,b) Put64( m->a, regs->__##b );
-    FOR_EACH_REG(X)
-#undef X
-    m->ip = regs->__rip;
-    ImportFlags( m, regs->__rflags );
-    memcpy( m->xmm, &context->uc_mcontext->__fs.__fpu_xmm0, 256 );
-    m->mxcsr = context->uc_mcontext->__fs.__fpu_mxcsr;
-    m->gs.base = (uintptr_t)teb;
-    m->stashaddr = 0;
-}
-
-static void store_context( const struct Machine *m, ucontext_t *context )
-{
-    _STRUCT_X86_THREAD_STATE64 *regs = &context->uc_mcontext->__ss;
-
-#define X(a,b) regs->__##b = Get64( m->a );
-    FOR_EACH_REG(X)
-#undef X
-    regs->__rip = m->ip;
-    regs->__rflags = (regs->__rflags & ~FLAGS_MASK) | (ExportFlags( m->flags ) & (FLAGS_MASK | FLAG_TF));
-    memcpy( &context->uc_mcontext->__fs.__fpu_xmm0, m->xmm, 256 );
-    context->uc_mcontext->__fs.__fpu_mxcsr = m->mxcsr;
-}
-
-static void undo_instruction( struct thread *t )
-{
-    memcpy( t->m.beg, t->saved_regs, sizeof(t->saved_regs) );
-    if (t->xmm_saved) memcpy( t->m.xmm, t->saved_xmm, sizeof(t->saved_xmm) );
-    t->xmm_saved = false;
-    t->m.ip = t->saved_ip;
-    t->m.flags = t->saved_flags;
-    t->m.stashaddr = 0;
-}
-
-/* The nested fault handler returns here.  Jumping straight out of a nested
- * handler breaks the process under Rosetta. */
-static void landing( struct thread *t )
-{
-    __builtin_longjmp( t->landing_buf, 1 );
-}
-
-/* State we do not carry over (x87, MMX, AVX, segment registers) and
- * instructions that belong to the system. */
-static bool is_unsupported( u64 rde )
-{
-    unsigned int op = Mopcode( rde );
-
-    if (IsVex( rde )) return true;
-    if (op < 0x100)
-        return (op >= 0xd8 && op <= 0xdf) || op == 0x9b ||      /* x87 */
-               (op >= 0xcc && op <= 0xcf) || op == 0xf1 ||      /* interrupts, iret */
-               op == 0xf4 || op == 0x8e || op == 0x8c;          /* hlt, segment registers */
-    if (op == 0x1ae) return !(IsModrmRegister( rde ) && ModrmReg( rde ) >= 5 && !Rep( rde ) && !Osz( rde ));    /* fences are fine */
-    if (op == 0x101 || op == 0x105 || op == 0x177 || op == 0x1c7) return true;
-    /* MMX: these without a 66, F2 or F3 prefix */
-    return ((op >= 0x160 && op <= 0x17f) || (op >= 0x1d0 && op <= 0x1ff) ||
-            op == 0x12a || op == 0x12c || op == 0x12d) && !Osz( rde ) && !Rep( rde );
-}
-
-static bool is_general( unsigned int op )
-{
-    return op < 0x100 || op == 0x11f || (op >= 0x140 && op <= 0x14f) || (op >= 0x180 && op <= 0x19f) ||
-           (op >= 0x1a2 && op <= 0x1a5) || (op >= 0x1ab && op <= 0x1ad) || (op >= 0x1af && op <= 0x1b1) ||
-           op == 0x1b3 || (op >= 0x1b6 && op <= 0x1c1) || (op >= 0x1c8 && op <= 0x1cf);
-}
-
-static inline u64 read_code( u64 addr )
-{
-    return *(const volatile u64 *)addr;
-}
-
-static __attribute__((noinline)) void decode( struct Machine *m, struct decoded *d, u64 pc )
-{
-    u64 rde;
-
-    LoadInstruction( m, pc );
-    rde = m->xedd->op.rde;
-    d->pc    = 0;
-    d->rde   = rde;
-    d->disp  = m->xedd->op.disp;
-    d->uimm0 = m->xedd->op.uimm0;
-    d->func  = (op_func)GetOpForRde( rde );
-    d->len   = Oplength( rde );
-    d->kind  = is_unsupported( rde ) ? UNSUPPORTED : is_general( Mopcode( rde )) ? PLAIN : USES_XMM;
-
-    /* near the end of a page the comparison could read past it: decode every time */
-    if ((pc & (PAGE - 1)) > PAGE - 16) return;
-    d->bytes[0] = read_code( pc );
-    d->bytes[1] = read_code( pc + 8 );
-    d->mask[0]  = d->len >= 8 ? ~0ull : (1ull << d->len * 8) - 1;
-    d->mask[1]  = d->len <= 8 ? 0 : (1ull << (d->len - 8) * 8) - 1;
-    d->pc       = pc;
-}
-
-static inline struct decoded *get_decoded( struct thread *t, u64 pc )
-{
-    struct decoded *d = &t->decoded[pc % DECODED_COUNT];
-
-    if (__builtin_expect( d->pc != pc || ((read_code( pc ) ^ d->bytes[0]) & d->mask[0]) ||
-                          (d->mask[1] && ((read_code( pc + 8 ) ^ d->bytes[1]) & d->mask[1])), 0 ))
-        decode( &t->m, d, pc );
-    return d;
-}
-
-/* Only the program's own code is interpreted, never Wine's Mac-side code. */
-static inline bool is_program_code( struct thread *t, u64 pc )
-{
-    if (pc - image_start < image_end - image_start) return true;
-    if (t->last_code_page == pc / PAGE) return true;
-    if (pc >> 47 || !(host.page_prot( (void *)pc ) & PROT_EXEC)) return false;
-    t->last_code_page = pc / PAGE;
-    return true;
-}
 
 /* Stop using the page. False if somebody else did already, or if the memory is gone:
  * then its protection is not ours to restore. */
@@ -317,6 +98,7 @@ static bool release( uintptr_t page )
 {
     uintptr_t expected = page;
 
+    retries = 0;
     released_page = page;
     return atomic_compare_exchange_strong( &taken_page, &expected, 0 );
 }
@@ -330,125 +112,10 @@ static void give_up( uintptr_t page, const char *reason, u64 ip, bool for_good )
     say( "gave up on page %lx at %lx: %s\n", page, (long)ip, reason );
 }
 
-static void run( struct thread *t, uintptr_t page )
-{
-    struct Machine *m = &t->m;
-    long off_page = 0, total = 0;
-
-    for (;;)
-    {
-        struct decoded *d;
-
-        if (m->ip - page < PAGE)
-        {
-            off_page = 0;
-            if (total > STAY_TOTAL) break;
-        }
-        else if (!is_program_code( t, m->ip ) || ++off_page > STAY_OFF_PAGE) break;
-
-        memcpy( t->saved_regs, m->beg, sizeof(t->saved_regs) );
-        t->saved_ip = m->ip;
-        t->saved_flags = m->flags;
-
-        d = get_decoded( t, m->ip );
-        if (d->kind == UNSUPPORTED) siglongjmp( m->onhalt, 1 );
-        if (d->kind == USES_XMM)
-        {
-            memcpy( t->saved_xmm, m->xmm, sizeof(t->saved_xmm) );
-            t->xmm_saved = true;
-        }
-        m->oplen = d->len;
-        m->ip += d->len;
-        d->func( m, d->rde, d->disp, d->uimm0 );
-        m->oplen = 0;
-        t->xmm_saved = false;
-        total++;
-        if (m->flags & FLAG_TF) break;  /* the program asked for a single step */
-    }
-    t->instructions += total;
-}
-
-/* The program's own fault, raised while we were executing its instruction. */
-static bool redirect_nested_fault( ucontext_t *context, const siginfo_t *info, void *teb )
-{
-    _STRUCT_X86_THREAD_STATE64 *regs = &context->uc_mcontext->__ss;
-    int i;
-
-    for (i = 0; i < MAX_THREADS; i++)
-    {
-        struct thread *t = &threads[i];
-
-        if (t->teb != teb || !t->interpreting) continue;
-        t->interpreting = false;
-        t->fault_info = *info;
-        t->fault_trap = context->uc_mcontext->__es.__trapno;
-        t->fault_err  = context->uc_mcontext->__es.__err;
-        regs->__rip = (uintptr_t)landing;
-        regs->__rdi = (uintptr_t)t;
-        regs->__rsp = ((regs->__rsp - 512) & ~15ull) - 8;
-        return true;
-    }
-    return false;
-}
-
-static int interpret( ucontext_t *context, siginfo_t *info, void *teb, uintptr_t page )
-{
-    const uintptr_t ip = context->uc_mcontext->__ss.__rip;
-    const char *volatile failure = NULL;
-    volatile int resume = 1;
-    struct thread *t;
-    sigset_t faults, old_mask;
-
-    visits++;
-    if (!(t = get_thread( teb )))
-    {
-        give_up( page, "too many threads", ip, true );
-        return 1;
-    }
-    load_context( &t->m, context, teb );
-
-    /* the program's own faults have to get through while we are in this handler */
-    sigemptyset( &faults );
-    sigaddset( &faults, SIGSEGV );
-    sigaddset( &faults, SIGBUS );
-    pthread_sigmask( SIG_UNBLOCK, &faults, &old_mask );
-
-    if (__builtin_setjmp( t->landing_buf ))
-    {
-        /* hand the fault to Wine as if the instruction had run natively */
-        undo_instruction( t );
-        *info = t->fault_info;
-        context->uc_mcontext->__es.__trapno     = t->fault_trap;
-        context->uc_mcontext->__es.__err        = t->fault_err;
-        context->uc_mcontext->__es.__faultvaddr = (uintptr_t)t->fault_info.si_addr;
-        resume = 0;
-    }
-    else if (sigsetjmp( t->m.onhalt, 0 ))
-    {
-        /* An instruction for the real processor: let the thread run it natively. */
-        t->interpreting = false;
-        undo_instruction( t );
-        if (t->m.ip - page < PAGE || page - t->m.ip < 15) failure = "unsupported instruction";
-    }
-    else
-    {
-        t->m.canhalt = true;
-        t->interpreting = true;
-        run( t, page );
-        t->interpreting = false;
-    }
-    t->m.canhalt = false;
-    pthread_sigmask( SIG_SETMASK, &old_mask, NULL );
-    store_context( &t->m, context );
-    if (failure) give_up( page, failure, t->m.ip, true );     /* takes a lock of Wine's: signals are blocked again */
-    return resume;
-}
-
 #include "page_copies.h"
 
 static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
 {
-    static _Atomic int retries;
     const uintptr_t ip = context->uc_mcontext->__ss.__rip, addr = (uintptr_t)info->si_addr;
     /* The jump to an instruction failed, or an instruction reaches into the next page.
      * A write to the running instruction has the same address; the processor tells them apart. */
@@ -457,13 +124,12 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
     uintptr_t page;
     int ret = 0;
 
-    if (redirect_nested_fault( context, info, teb )) return 1;
     /* Another signal came at the same moment: its handler is about to start, and the fault is
      * reported there. Let it run; the thread then faults again at the right place. */
     if (ip == signal_entry && (addr - taken_page < PAGE || addr - released_page < PAGE || (copies_exist && addr == CP_TRAP)))
         return 1;
 
-    inside++;   /* before reading taken_page: see free_threads() */
+    inside++;   /* before reading taken_page and all_copies: see cp_free() */
     page = taken_page;
     if (all_copies[0])
     {
@@ -479,15 +145,12 @@ static int handle_fault( ucontext_t *context, siginfo_t *info, void *teb )
     {
         /* if the program itself made the page not executable, this is its own fault */
         if (is_fetch && !(host.page_prot( (void *)addr ) & PROT_EXEC)) ;
-        else if (context->uc_mcontext->__ss.__rflags & FLAG_TF)
-        {
-            give_up( page, "single step", ip, false );     /* only the processor can raise that exception */
-            ret = 1;
-        }
         else
         {
-            retries = 0;
-            ret = use_copies && is_fetch && ip == addr ? cp_enter( context, info, teb, page ) : interpret( context, info, teb, page );
+            const char *failure = context->uc_mcontext->__ss.__rflags & FLAG_TF
+                ? "single step" : cp_enter( context, teb, page );      /* only the processor can raise that exception */
+            if (failure) give_up( page, failure, ip, !(context->uc_mcontext->__ss.__rflags & FLAG_TF) );
+            ret = 1;
         }
     }
     else if (is_fetch && addr - released_page < PAGE && (host.page_prot( (void *)addr ) & PROT_EXEC) &&
@@ -609,7 +272,7 @@ static void find_image( uintptr_t page )
         image_end = base + size;
         return;
     }
-    image_start = page;
+    image_start = page - 15;    /* an instruction may start on the page before */
     image_end = page + PAGE;
 }
 
@@ -796,7 +459,8 @@ static bool request_page( uintptr_t page, pthread_t thread )
 static bool try_page( uintptr_t page, pthread_t thread, double share_before )
 {
     const long visits_before = visits;
-    double share;
+    long visits_then;
+    double share, start, ours;
 
     find_image( page );
     if (!request_page( page, thread ))      /* not counted as a try */
@@ -805,10 +469,14 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
         return false;
     }
     usleep( 20000 );
+    visits_then = visits;
+    start = now();
     share = server_share( 80 );
-    say( "server %.0f%%, page %lx -> server %.0f%%, %ld visits\n", share_before * 100, page, share * 100, visits - visits_before );
-    /* with copies every call from outside the module still costs one fault */
-    if ((share < SERVER_QUIET || (use_copies && share < 0.7 * share_before)) && visits != visits_before && taken_page == page) return true;
+    /* every call from outside the module still costs a fault, which Rosetta's thread has to handle */
+    ours = (visits - visits_then) * VISIT_COST / (now() - start);
+    say( "server %.0f%%, page %lx -> server %.0f%%, up to %.0f%% of that for %ld visits\n",
+         share_before * 100, page, share * 100, ours * 100, visits - visits_before );
+    if (share - ours < SERVER_QUIET && visits != visits_before && taken_page == page) return true;
     if (release( page )) host.restore( (void *)page );
     add_tried( page );
     return false;
@@ -924,25 +592,19 @@ static void *watch( void *arg )
     uintptr_t page = 0;     /* the page we took */
     long last_visits = 0;
     int calm = 0;
-    bool clean = true;      /* no memory of threads to free */
+    bool done = false;
 
     (void)arg;
     pthread_setname_np( "cyder page watcher" );
-    while (now() < end && tried_count < MAX_PAGES)
+    while (!done && now() < end && tried_count < MAX_PAGES)
     {
         double share = server_share( 100 );
 
-        if (!page && !clean) clean = free_threads();
         if (!page)
         {
             if (share < SERVER_BUSY) continue;
-            if (!(page = choose_page( share )))
-            {
-                clean = false;
-                continue;
-            }
+            if (!(page = choose_page( share ))) continue;
             calm = 0;
-            clean = false;
             last_visits = visits;
             end = now() + WATCH_SECONDS;
         }
@@ -953,11 +615,13 @@ static void *watch( void *arg )
         }
         else
         {
+            enum cp_state state;
+
             end = now() + WATCH_SECONDS;
             calm = visits == last_visits ? calm + 1 : 0;
             last_visits = visits;
             if (calm <= GIVE_BACK_TICKS) continue;
-            if (copies_exist && !cp_stop())     /* busy inside the copies */
+            if ((state = cp_stop()) == CP_BUSY)     /* in the copies all the time, without a fault */
             {
                 cp_go_on();
                 calm = 0;
@@ -965,13 +629,13 @@ static void *watch( void *arg )
             }
             if (release( page )) host.restore( (void *)page );
             say( "page %lx not used any more, given back after %ld visits\n", page, last_visits );
-            if (copies_exist) cp_free();
+            /* Rosetta still busy: this was not the page, or not the only one. Keep the memory for the next. */
+            done = share < SERVER_BUSY;
+            if (!done || state == CP_STUCK) cp_go_on();
             page = 0;
         }
     }
-    while (copies_exist && !cp_stop()) usleep( 100000 );   /* after a give-up threads may still be in there */
-    if (copies_exist) cp_free();
-    while (!clean && !(clean = free_threads())) usleep( 100000 );
+    cp_free();
     say( "detector ended\n" );
     return NULL;
 }
@@ -985,28 +649,17 @@ static const struct cyder_page_interp_ops ops = { handle_fault, set_protection, 
 __attribute__((visibility("default")))
 const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_page_interp_host *from_wine )
 {
-    const char *log = getenv( "CYDER_PAGE_INTERP_LOG" ), *mode = getenv( "CYDER_PAGE_INTERP_MODE" );
+    const char *log = getenv( "CYDER_PAGE_INTERP_LOG" );
     const char *fixed = getenv( "CYDER_PAGE_INTERP_PAGE" );
     pthread_t thread;
-    void *ptr;
 
     if (from_wine->version != CYDER_PAGE_INTERP_VERSION) return NULL;
     host = *from_wine;
     if (log && *log) log_fd = open( log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600 );
 
-    ptr = mmap( NULL, MAX_THREADS * sizeof(*threads), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
-    if (ptr == MAP_FAILED) return NULL;
-    threads = ptr;
     signal_entry = (uintptr_t)dlsym( RTLD_DEFAULT, "_sigtramp" );
     if (!signal_entry) say( "_sigtramp not found\n" );
-    blink_system.mode = XED_MACHINE_MODE_LONG;
-    pthread_mutex_init( &blink_system.sig_lock, NULL );
-
-    if (!mode || strcmp( mode, "interpret" ))
-    {
-        cp_reserve();
-        use_copies = true;
-    }
+    cp_find_wine();
 
     if (fixed && *fixed)    /* for tests: one known page from the start, no detector */
     {
@@ -1027,6 +680,6 @@ const struct cyder_page_interp_ops *cyder_page_interp_start( const struct cyder_
         if (sigaction( SIGUSR2, &action, NULL ) || pthread_create( &thread, NULL, watch, NULL )) return NULL;
         pthread_detach( thread );
     }
-    say( "started in process %d, %s\n", getpid(), use_copies ? "copies" : "interpreter" );
+    say( "started in process %d\n", getpid() );
     return &ops;
 }

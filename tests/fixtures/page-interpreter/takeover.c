@@ -1,11 +1,12 @@
 /* How the library takes a page and lets go of it, without Wine.
- * Usage: takeover LIBRARY fixed|late|freed|shared|locked|signals
+ * Usage: takeover LIBRARY fixed|late|freed|shared|locked|signals|killed
  *   fixed: single steps, a write to the running instruction, and protection changes
  *   late:  the signal that asks a thread to take its page arrives late
  *   freed: the program frees the page while it is taken
  *   shared: two threads run on the page; Rosetta aborts if one is on it when the other takes it
  *   locked: the same, and the other thread often holds the memory lock when it is paused
- *   signals: signals come for the thread while the library looks for its page */
+ *   signals: signals come for the thread while the library looks for its page
+ *   killed: a thread is ended while the library copies code for it */
 #define _DARWIN_C_SOURCE
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -32,12 +33,14 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t thread_a, thread_b;
 static _Atomic int prot_seen = RWX, restored, taken_a, taken_b, wrong_thread, traps, faults, declined, stop;
 static _Thread_local bool owner;
+static _Thread_local int die_at;        /* end this thread when the library asks for a protection so many times more */
 
 static int try_lock( void ) { return owner = !pthread_mutex_trylock( &lock ); }
 static void unlock( void ) { owner = false; pthread_mutex_unlock( &lock ); }
 
 static int page_prot( void *addr )
 {
+    if (die_at && !--die_at) pthread_exit( NULL );
     if ((uintptr_t)addr - (uintptr_t)BASE >= 0x8000) return 0;      /* not the program's memory */
     if (owner)      /* called while the page is being taken: by the thread that runs on it? */
     {
@@ -279,6 +282,47 @@ static int test_freed( void )
     return bad;
 }
 
+/* The second time is while it copies, the first before that. */
+static void *die_on_page( void *arg )
+{
+    use_signal_stack();
+    die_at = 2;
+    ((void (*)(void))(PAGE_A + 0x400))();
+    return (void *)1;       /* not reached */
+}
+
+static _Atomic int called_later;
+static void *call_later( void *arg )
+{
+    use_signal_stack();
+    ((void (*)(void))PAGE_A)();
+    called_later = 1;
+    return NULL;
+}
+
+static int test_killed( void )
+{
+    pthread_t a, b;
+    void *result;
+    int i, bad = 0;
+
+    memcpy( PAGE_A + 0x400, slow_code, sizeof(slow_code) );
+    pthread_create( &a, NULL, run, PAGE_A );
+    for (i = 0; i < 100 && real_prot( PAGE_A ) != (PROT_READ | PROT_WRITE); i++) usleep( 100000 );
+    sleep( 1 );     /* let the detector decide to keep it */
+    pthread_create( &b, NULL, die_on_page, NULL );
+    pthread_join( b, &result );
+    bad |= check( "thread ended while it was on the page", (long)result, !result && real_prot( PAGE_A ) == (PROT_READ | PROT_WRITE) );
+    stop = 1;
+    pthread_join( a, NULL );
+    for (i = 0; i < 80 && real_prot( PAGE_A ) != RWX; i++) usleep( 100000 );
+    bad |= check( "protection of the page later", real_prot( PAGE_A ), real_prot( PAGE_A ) == RWX );
+    pthread_create( &b, NULL, call_later, NULL );
+    for (i = 0; i < 50 && !called_later; i++) usleep( 100000 );
+    bad |= check( "another thread can use the page", called_later, called_later );
+    return bad;
+}
+
 int main( int argc, char **argv )
 {
     static const struct cyder_page_interp_host host = { CYDER_PAGE_INTERP_VERSION, page_prot, restore, try_lock, unlock };
@@ -307,5 +351,6 @@ int main( int argc, char **argv )
     use_lock = !strcmp( argv[2], "locked" );
     if (use_lock || !strcmp( argv[2], "shared" )) return test_shared();
     if (!strcmp( argv[2], "signals" )) return test_signals();
+    if (!strcmp( argv[2], "killed" )) return test_killed();
     return test_freed();
 }

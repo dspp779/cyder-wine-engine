@@ -457,7 +457,7 @@ int main(int ac, char **av) {
         cyder_page_interp_start_func start =
             l ? (cyder_page_interp_start_func)dlsym(l, "cyder_page_interp_start") : 0;
         if (!start || !(ops = start(&host))) {
-            puts("cannot start the interpreter");
+            puts("cannot start the library");
             return 2;
         }
     }
@@ -541,7 +541,7 @@ int main(int ac, char **av) {
         if (sk[0] || sk[1]) {
             skipped++;
             if (sk[0] != sk[1] && skipped < 8) {
-                printf("signal native %d interp %d:", sk[0], sk[1]);
+                printf("signal native %d copy %d:", sk[0], sk[1]);
                 for (int q = 0; q < n; q++)
                     printf(" %02x", ins[q]);
                 puts("");
@@ -571,10 +571,10 @@ int main(int ac, char **av) {
                 for (int q = 0; q < n; q++)
                     printf(" %02x", ins[q]);
                 if (rd >= 0)
-                    printf("  reg %d native %llx interp %llx", rd, o[0][rd], o[1][rd]);
+                    printf("  reg %d native %llx copy %llx", rd, o[0][rd], o[1][rd]);
                 if (md >= 0) {
                     md &= ~7;
-                    printf("  mem +%x native %llx interp %llx", md, *(u64 *)(m1 + md), *(u64 *)(SC + md));
+                    printf("  mem +%x native %llx copy %llx", md, *(u64 *)(m1 + md), *(u64 *)(SC + md));
                 }
                 puts("");
             }

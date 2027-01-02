@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # cyder-ntdll-page-interpreter.patch and cyder-pageinterp.so: wiring, apply
-# order and round-trip on the CX26 sources, then the library itself: random
-# instructions against Rosetta, and the edges of the interpreted page.
+# order and round-trip on the CX26 sources, then the library itself: lengths of
+# instructions, random instructions and jumps against Rosetta, code that changes, and
+# how a page is taken and given back.
 # The programs that need Wine are listed in docs/rosetta-page-interpreter/README.md.
 set -euo pipefail
 
@@ -50,20 +51,12 @@ else
   echo "SKIP patch round-trip: source archive not found at $ARCHIVE"
 fi
 
-# The library: use a built one, or build it if Blink can be fetched.
+# The library: use a built one, or build it.
 LIBRARY="${CYDER_PAGE_INTERP_LIBRARY:-}"
 if [[ -z "$LIBRARY" ]]; then
   LIBRARY="$TMP_DIR/cyder-pageinterp.so"
-  if ! CYDER_PAGE_INTERP_OUTPUT="$LIBRARY" CYDER_PAGE_INTERP_LICENSE_DIR="$TMP_DIR/license" \
-      bash "$ROOT/scripts/build-cyder-page-interpreter.sh" >"$TMP_DIR/build.log" 2>&1; then
-    if grep -qE 'Could not resolve host|unable to access' "$TMP_DIR/build.log"; then
-      echo "PASS page interpreter wiring; SKIP the library: Blink could not be fetched"
-      exit 0
-    fi
-    cat "$TMP_DIR/build.log" >&2
-    fail "the library does not build"
-  fi
-  [[ -s "$TMP_DIR/license/LICENSE" && -s "$TMP_DIR/license/THIRD-PARTY.txt" ]] || fail "license files missing"
+  CYDER_PAGE_INTERP_OUTPUT="$LIBRARY" bash "$ROOT/scripts/build-cyder-page-interpreter.sh" >"$TMP_DIR/build.log" 2>&1 ||
+    { cat "$TMP_DIR/build.log" >&2; fail "the library does not build"; }
 fi
 [[ "$(lipo -archs "$LIBRARY")" == x86_64 ]] || fail "the library is not x86_64"
 otool -l "$LIBRARY" | grep -Eq 'minos 10\.15$|version 10\.15$' || fail "the library does not target macOS 10.15"
@@ -75,27 +68,25 @@ if ! arch -x86_64 /usr/bin/true 2>/dev/null || [[ "$(arch -x86_64 /usr/sbin/sysc
   echo "PASS page interpreter wiring and library; SKIP running it: no Rosetta"
   exit 0
 fi
-for name in fuzz flow edges takeover; do
+for name in lengths changes fuzz flow edges takeover; do
   /usr/bin/clang -arch x86_64 -O2 -w -I"$ROOT/runtime/page-interpreter" "$FIXTURES/$name.c" -o "$TMP_DIR/$name"
 done
-for mode in copies interpret; do
-  CYDER_PAGE_INTERP_MODE="$mode" "$TMP_DIR/edges" "$LIBRARY" || fail "edges of the page, $mode"
+"$TMP_DIR/lengths" || fail "lengths of instructions"
+"$TMP_DIR/changes" "$LIBRARY" || fail "code that changes, or at the end of the page"
+"$TMP_DIR/edges" "$LIBRARY" || fail "edges of the page"
+pids=()
+for seed in 1 2 3; do
+  "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/run-fuzz-$seed.log" & pids+=("$!")
+  # more programs than one area has room for, so that it is emptied as well
+  "$TMP_DIR/flow" "$LIBRARY" "$seed" 200 >"$TMP_DIR/run-flow-$seed.log" & pids+=("$!")
+  "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 100 signals >"$TMP_DIR/run-flow-signals-$seed.log" & pids+=("$!")
 done
-for mode in copies interpret; do      # one after the other: the detector goes by processor time
-  export CYDER_PAGE_INTERP_MODE="$mode"
-  pids=()
-  for seed in 1 2 3; do
-    "$TMP_DIR/fuzz" "$LIBRARY" 10000 "$seed" >"$TMP_DIR/fuzz-$mode-$seed.log" & pids+=("$!")
-    "$TMP_DIR/flow" "$LIBRARY" "$seed" 100 >"$TMP_DIR/flow-$mode-$seed.log" & pids+=("$!")
-    "$TMP_DIR/flow" "$LIBRARY" "$((seed + 10))" 60 signals >"$TMP_DIR/flow-signals-$mode-$seed.log" & pids+=("$!")
-  done
-  for how in fixed freed late shared locked signals; do
-    "$TMP_DIR/takeover" "$LIBRARY" "$how" >"$TMP_DIR/takeover-$mode-$how.log" 2>&1 & pids+=("$!")
-  done
-  status=0
-  for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-  tail -n 99 "$TMP_DIR"/*-"$mode"-*.log
-  [[ "$status" == 0 ]] || fail "$mode and Rosetta disagree, or a page was not taken and given back properly"
+for how in fixed freed late shared locked signals killed; do
+  "$TMP_DIR/takeover" "$LIBRARY" "$how" >"$TMP_DIR/run-takeover-$how.log" 2>&1 & pids+=("$!")
 done
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+tail -n 99 "$TMP_DIR"/run-*.log
+[[ "$status" == 0 ]] || fail "copies and Rosetta disagree, or a page was not taken and given back properly"
 
-echo "PASS page interpreter: wiring, round-trip, library, edges, taking pages, random instructions and random jumps, with copies and interpreted"
+echo "PASS page interpreter: wiring, round-trip, library, lengths, changing code, edges, taking pages, random instructions and random jumps"
