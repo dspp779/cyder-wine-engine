@@ -119,6 +119,8 @@ assert_contains "$output" "--disable-tests" "runtime builds should skip Wine reg
 assert_contains "$output" "install/wine-cx26-x86_64" "dry-run should install to CX26 prefix"
 assert_contains "$output" "make -j" "dry-run should show the compile step"
 assert_contains "$output" "make install" "dry-run should show the install step"
+assert_contains "$output" "build-cyder-page-interpreter.sh" \
+  "dry-run should build the page interpreter after Wine install"
 assert_contains "$output" "build-cyder-cxcompatdb.sh" \
   "dry-run should build the standalone cxcompatdb after Wine install"
 assert_contains "$output" "bundle-wine-dylibs.sh" "dry-run should bundle relocatable dylibs after install"

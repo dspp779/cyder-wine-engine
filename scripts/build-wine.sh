@@ -392,6 +392,12 @@ apply_cyder_patch() {
     echo "Already applied: $(basename "$patch_file") (guard detected)"
     return 0
   fi
+  # Later MapleStory patches change the same files, so the reverse check can fail.
+  if [[ "$(basename "$patch_file")" == "cyder-ntdll-page-interpreter.patch" ]] &&
+     grep -Fq 'init_cyder_page_interp();' "$WINE_SRC/dlls/ntdll/unix/loader.c"; then
+    echo "Already applied: $(basename "$patch_file") (guard detected)"
+    return 0
+  fi
   if patch --forward --batch --dry-run -s -d "$WINE_SRC" -p1 < "$patch_file"; then
     patch --forward --batch -s -d "$WINE_SRC" -p1 < "$patch_file"
     echo "Applied $(basename "$patch_file")"
@@ -557,6 +563,7 @@ if [[ "$CX_VERSION" == "26" ]]; then
   apply_cyder_patch "$OGOM/patches/wine-win32u-full-client-visible-rect.patch"
   apply_cyder_patch "$OGOM/patches/cyder-ntdll-native-ddraw-path.patch"
   apply_cyder_patch "$OGOM/patches/cyder-ntdll-mono-gs-last-error.patch"
+  apply_cyder_patch "$OGOM/patches/cyder-ntdll-page-interpreter.patch"
   apply_cyder_patch "$OGOM/patches/cyder-wpcap-pcap-init-availability.patch"
 
   apply_maplestory_patch() {
@@ -725,6 +732,11 @@ if [[ "$CONFIGURE_ONLY" -eq 0 ]]; then
     CC="${CC:-/usr/bin/clang -arch x86_64}" OBJC="${OBJC:-/usr/bin/clang -arch x86_64}" \
     CFLAGS="$CYDER_HOST_CFLAGS" OBJCFLAGS="$CYDER_HOST_OBJCFLAGS" LDFLAGS="$CYDER_HOST_LDFLAGS" \
     make install
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "+ $SCRIPT_DIR/build-cyder-page-interpreter.sh"
+  else
+    WINE_INSTALL="$WINE_INSTALL" "$SCRIPT_DIR/build-cyder-page-interpreter.sh"
+  fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "+ $SCRIPT_DIR/build-cyder-cxcompatdb.sh"
   else
