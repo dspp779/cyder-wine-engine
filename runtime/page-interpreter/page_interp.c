@@ -707,8 +707,15 @@ static bool take_while_paused( uintptr_t page, pthread_t thread )
         mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
 
         if (!paused[i]) continue;
-        if (thread_get_state( list[i], x86_THREAD_STATE64, (thread_state_t)&regs, &size ) ||
-            regs.__rip - page < PAGE) is_free = !page;
+        if (thread_get_state( list[i], x86_THREAD_STATE64, (thread_state_t)&regs, &size ))
+        {
+            /* A thread that has not run yet has no state. It is paused, so it cannot be on the page. */
+            thread_extended_info_data_t info;
+            size = THREAD_EXTENDED_INFO_COUNT;
+            if (!thread_info( list[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &size ) && !info.pth_user_time) continue;
+            is_free = !page;
+        }
+        else if (regs.__rip - page < PAGE) is_free = !page;
     }
     end = now() + PAUSE_MS / 1e3;
     if (is_free)
@@ -748,7 +755,11 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
     double share;
 
     find_image( page );
-    if (!request_page( page, thread )) return false;    /* not counted as a try */
+    if (!request_page( page, thread ))      /* not counted as a try */
+    {
+        say( "page %lx could not be taken\n", page );
+        return false;
+    }
     usleep( 20000 );
     share = server_share( 80 );
     say( "server %.0f%%, page %lx -> server %.0f%%, %ld visits\n", share_before * 100, page, share * 100, visits - visits_before );
@@ -758,7 +769,7 @@ static bool try_page( uintptr_t page, pthread_t thread, double share_before )
     return false;
 }
 
-struct candidate { uintptr_t page; pthread_t thread; int hits; };
+struct candidate { uintptr_t page; pthread_t thread; int hits, changes; };
 
 /* Where do the threads run?  Only pages the program may both write and run. */
 static int find_candidates( struct candidate *list )
@@ -782,9 +793,10 @@ static int find_candidates( struct candidate *list )
             if (page < 0x10000 || page >> 47) continue;
             if ((host.page_prot( (void *)page ) & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC)) continue;
             if (!(thread = pthread_from_mach_thread_np( s.ports[i] ))) continue;
-            for (j = 0; j < count && list[j].page != page; j++) ;
+            /* by thread too: the one that is there most has to take the page */
+            for (j = 0; j < count && (list[j].page != page || list[j].thread != thread); j++) ;
             if (j == MAX_PAGES) continue;
-            if (j == count) list[count++] = (struct candidate){ page, thread, 0 };
+            if (j == count) list[count++] = (struct candidate){ page, thread, 0, 0 };
             list[j].hits++;
         }
         free_sample( &s );
@@ -793,11 +805,40 @@ static int find_candidates( struct candidate *list )
     return count;
 }
 
-/* Try the pages where most samples were first. Returns the page that was kept, or 0. */
+/* The page that Rosetta translates again and again is one whose bytes keep changing. */
+static void count_changes( struct candidate *list, int count )
+{
+    static u8 before[MAX_PAGES][PAGE], after[PAGE];
+    bool have[MAX_PAGES];
+    mach_vm_size_t got;
+    int i, round;
+
+    for (i = 0; i < count; i++)
+        have[i] = !mach_vm_read_overwrite( mach_task_self(), list[i].page, PAGE, (mach_vm_address_t)before[i], &got );
+    for (round = 0; round < 10; round++)
+    {
+        usleep( 2000 );
+        for (i = 0; i < count; i++)
+        {
+            if (!have[i] || mach_vm_read_overwrite( mach_task_self(), list[i].page, PAGE, (mach_vm_address_t)after, &got )) continue;
+            if (!memcmp( before[i], after, PAGE )) continue;
+            list[i].changes++;
+            memcpy( before[i], after, PAGE );
+        }
+    }
+}
+
+/* Try the pages that changed most, then those with most samples. Pages that did not change are
+ * tried only if none did: a program may write the same values. Returns the page that was kept, or 0. */
 static uintptr_t choose_page( double share )
 {
     static struct candidate list[MAX_PAGES];
     int count = find_candidates( list ), best, i;
+    bool changed = false;
+
+    count_changes( list, count );
+    for (i = 0; i < count; i++) if (list[i].changes) changed = true;
+    for (i = 0; changed && i < count; i++) list[i].hits = list[i].changes ? list[i].hits + 1000 * list[i].changes : 0;
 
     while (tried_count < MAX_PAGES)
     {

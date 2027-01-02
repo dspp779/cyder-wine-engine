@@ -16,7 +16,8 @@ protection sorts name lists with its working variables next to its code, on page
 
 1. A thread watches Rosetta's `com.apple.rosetta.exceptionserver` thread. When that uses more than
    12% of a core, it samples where the program's threads run, and considers only pages the program
-   may both write and run.
+   may both write and run. Of those it tries first the one whose bytes change most often in ten looks, 2 ms
+   apart. If none changes, it goes by where most samples were.
 2. The thread that uses the page takes away its execute permission, on the Mac side
    only. Rosetta has nothing to translate there, so writes run at full speed. Windows
    still reports the page as executable and no byte of the program changes.
@@ -49,7 +50,7 @@ Other programs do not load the library, and Intel Macs never do.
 | `runtime/page-interpreter/blink_host.c` | What Blink's core needs from its surroundings: direct memory access |
 | `runtime/page-interpreter/blink-fixes.patch` | Fixes to Blink's instructions |
 | `scripts/build-cyder-page-interpreter.sh` | Fetches Blink at a pinned commit and builds the library |
-| `tests/test-page-interpreter.sh` | Wiring, patch round-trip, random instructions, edges of the page |
+| `tests/test-page-interpreter.sh` | Wiring, patch round-trip, random instructions, random jumps, calls and returns, edges of the page |
 
 The library contains Blink (ISC) and its decoder (Apache 2.0). Their licenses go into
 `share/licenses/blink/` of the engine.
@@ -112,11 +113,29 @@ connected at character creation for 5 minutes, with BlackCipher running, and was
 | Result | cut off at 10 min 1 s, security message | still connected at 15 min 30 s | still connected at 15 min 31 s |
 | Window after the client started | about 40 s | 72 s | 69 s |
 
-The interpreter alone did not cause a disconnect at character selection. Automated input or screen capture is more
-likely, but not proven; something that only happens in the game world is also possible. A play test by hand, longer
-than 10 minutes, is still needed.
+The interpreter alone did not cause a disconnect at character selection.
+
+2027-01-02: the normal engine without the interpreter, with the small DLLs, entered the game world with one automated click and no screen
+capture. It was cut off with the same message **6 min 47 s after it connected to the world's server**. In the play test above that
+time was 6 min 48 s. So the interpreter is not needed for the disconnect, and no change to the start can be expected to
+cure it. Each was one run. Not separated: the small DLLs and automated input. Playing by hand was not tested.
 
 In the 69 s start the detector tried seven wrong pages before the right one.
+
+### Choosing and taking the page
+
+2027-01-02, with an experimental build that has the same check as commit `5b67760`. In 5 of 22 starts without an account, the right page was chosen but could not be taken: once for 32 s, twice for
+the whole 55 s of the run. One waiting thread had no registers to read (`KERN_INVALID_ARGUMENT`) and had used no
+processor time, and it was counted as being on the page. Such a thread is skipped now.
+
+In one start, 22 pages had samples. Only the right one changed, in 10 of 10 looks.
+
+The experimental build with both changes started with an account once: right page first, window 37 s after the client
+started, still connected at character selection after 15 min 33 s, closed normally. One of those threads was there.
+The version here differs slightly and was not tested with an account: it goes by samples when no page changes, and skips a
+thread without processor time for any error.
+Without an account it took the right page at the first try in 19 of 19 starts. Three full runs took 37, 37 and 38 s, and all four areas
+of memory were the same at the end as in a run without the interpreter.
 
 ## Rules worth keeping
 
@@ -126,12 +145,14 @@ In the 69 s start the detector tried seven wrong pages before the right one.
 | The thread that uses the page takes it | Done from another thread, Rosetta aborts with `unexpectedly need to EmulateForward` (4 of 4 runs) |
 | Pause all other threads while the page is taken, and only take it if none of them is on it | Same abort: `takeover.c shared` ended in it in 3 of 3 runs without the pause and in 0 of 14 with it |
 | The thread that pauses them takes no lock, and ends the pause after 5 ms at most | A paused thread may hold a lock of Wine or Rosetta |
+| Skip a paused thread that has no registers to read and has used no processor time, but no other one that cannot be read | It has not run, so it is not on the page. Counting it kept the page from being taken. No test program reproduces such a thread: `thread_create` and `pthread_create_suspended_np` give readable registers |
 | Number each request to take a page, and let only the thread it names answer | Wine blocks the signal during server calls, so it can arrive when another page is being tried. Without the check, `takeover.c late` ended in the same abort in one of two runs |
 | Take the page while holding Wine's memory lock | Otherwise Wine can change its protection at the same moment and undo it |
 | Change protections around the page, never with execute permission on it first | Another thread could start to run on it in between |
 | Forget the page when the program frees it | The address can belong to something else later |
 | Give the page back when the trap flag is set | Only the processor can raise the single-step exception |
 | A nested fault handler returns into `landing()` | Under Rosetta, `siglongjmp` out of a nested handler breaks the process |
+| Look for the page whose bytes change | Samples alone can lead to wrong pages first |
 | Compare the bytes in memory on every use of a decoded instruction | The program may change its own code |
 | Keep the decoded instructions | 99% of the instructions run are off the page; without the cache (25 M/s, not 100 M/s) nothing is gained |
 | Answer `cpuid` with the processor's own answer | Blink claims AVX |
